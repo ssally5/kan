@@ -37,6 +37,19 @@ button:disabled{
   opacity:.5;
   cursor:not-allowed;
 }
+.password-field{
+  position:relative;
+}
+.password-field input{
+  padding-right:52px;
+}
+.password-toggle{
+  position:absolute;
+  right:4px;
+  top:50%;
+  transform:translateY(-50%);
+  padding:7px;
+}
 .primary{
   background:var(--green);
   color:white;

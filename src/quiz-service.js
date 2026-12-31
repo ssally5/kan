@@ -5,4 +5,4 @@ export const generateQuiz=(source,length)=>api('/quiz/generate',{method:'POST',b
 export const getQuizDraft=()=>api('/quiz/draft');
 export const saveQuizDraft=(quizId,version,state)=>api('/quiz/draft/save',{method:'POST',body:{quizId,version,state}});
 export const deleteQuizDraft=(quizId,version)=>api('/quiz/draft/delete',{method:'POST',body:{quizId,version}});
-export const saveQuizFolder=(name,ids)=>api('/quiz/save-folder',{method:'POST',body:{name,ids}});
+export const saveQuizFolder=(destination,ids)=>api('/quiz/save-folder',{method:'POST',body:{...destination,ids}});

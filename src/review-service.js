@@ -1,0 +1,12 @@
+import {api} from './api-client.js';
+const timeZone=()=>{try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';}catch{return 'UTC';}};
+export const getReviewSettings=()=>api(`/review/settings?timeZone=${encodeURIComponent(timeZone())}`);
+export const getReviewDashboard=()=>api(`/review/dashboard?timeZone=${encodeURIComponent(timeZone())}`);
+export const getDueReviewCards=limit=>api(`/review/due?limit=${encodeURIComponent(limit||500)}&timeZone=${encodeURIComponent(timeZone())}`);
+export const getCompletedReviewCards=()=>api('/review/completed');
+export const enrollReviewWords=(entryIds,readdCompleted=false)=>api('/review/enroll',{method:'POST',body:{entryIds:entryIds.map(String),timeZone:timeZone(),readdCompleted}});
+export const enrollReviewFolders=folderIds=>api('/review/enroll-folders',{method:'POST',body:{folderIds,timeZone:timeZone()}});
+export const removeReviewWord=entryId=>api('/review/remove',{method:'POST',body:{entryId:String(entryId)}});
+export const gradeReviewWord=(entryId,grade,version)=>api('/review/grade',{method:'POST',body:{entryId:String(entryId),grade,version,timeZone:timeZone()}});
+export const saveReviewSettings=(mode,intervals)=>api('/review/settings',{method:'PUT',body:{mode,intervals,timeZone:timeZone()}});
+export const advanceEmptyReviewSession=()=>api('/review/advance-empty',{method:'POST',body:{}});

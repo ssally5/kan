@@ -128,22 +128,32 @@ export async function deleteDraft(db,userId,quizId,version) {
   return {ok:true};
 }
 
-export async function saveQuizFolder(db,userId,name,ids) {
-  if (typeof name!=='string' || name.trim().length<1 || name.trim().length>80) throw error(400,'Folder name must be 1–80 characters.');
+export async function saveQuizFolder(db,userId,name,ids,selectedFolderId) {
+  if ((name !== undefined) === (selectedFolderId !== undefined)) throw error(400,'Choose an existing folder or enter a new folder name.');
+  if (name !== undefined && (typeof name!=='string' || name.trim().length<1 || name.trim().length>80)) throw error(400,'Folder name must be 1–80 characters.');
+  if (selectedFolderId !== undefined && (typeof selectedFolderId!=='string' || !uuid.test(selectedFolderId))) throw error(400,'Choose a valid folder.');
   if (!Array.isArray(ids) || !ids.length || !ids.every(validId) || !unique(ids)) throw error(400,'Invalid quiz words.');
   const client=await db.connect();
   try {
     await client.query('BEGIN');
     const existing=await client.query('SELECT count(*)::int AS count FROM dictionary_entries WHERE id=ANY($1::bigint[])',[ids]);
     if (existing.rows[0].count!==ids.length) throw error(400,'One or more dictionary entries do not exist.');
-    const folderId=randomUUID();
-    await client.query('INSERT INTO kan_folders(user_id,folder_id,name) VALUES($1,$2,$3)',[userId,folderId,name.trim()]);
+    let folderId=selectedFolderId, folderName;
+    if (folderId) {
+      const folder=await client.query('SELECT name FROM kan_folders WHERE user_id=$1 AND folder_id=$2 FOR UPDATE',[userId,folderId]);
+      if (!folder.rows.length) throw error(403,'This folder does not belong to this account.');
+      folderName=folder.rows[0].name;
+    } else {
+      folderId=randomUUID();
+      folderName=name.trim();
+      await client.query('INSERT INTO kan_folders(user_id,folder_id,name) VALUES($1,$2,$3)',[userId,folderId,folderName]);
+    }
     await client.query(`INSERT INTO kan_saved_words(user_id,entry_id)
       SELECT $1,id FROM unnest($2::bigint[]) id ON CONFLICT DO NOTHING`,[userId,ids]);
-    await client.query(`INSERT INTO kan_folder_words(user_id,folder_id,entry_id)
-      SELECT $1,$2,id FROM unnest($3::bigint[]) id ON CONFLICT DO NOTHING`,[userId,folderId,ids]);
+    const inserted=await client.query(`INSERT INTO kan_folder_words(user_id,folder_id,entry_id)
+      SELECT $1,$2,id FROM unnest($3::bigint[]) id ON CONFLICT DO NOTHING RETURNING entry_id`,[userId,folderId,ids]);
     await client.query('COMMIT');
-    return {folderId};
+    return {folderId,name:folderName,added:inserted.rows.length,alreadyPresent:ids.length-inserted.rows.length};
   } catch (e) {
     await client.query('ROLLBACK');
     if (e.code==='23505') throw error(409,'A folder with that name already exists.');

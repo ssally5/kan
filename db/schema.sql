@@ -114,6 +114,37 @@ CREATE TABLE IF NOT EXISTS kan_review_progress (
   PRIMARY KEY(user_id,word_id)
 );
 
+-- Persistent spaced review tables. Existing Neon installations may already
+-- have these tables; these definitions only create missing objects.
+CREATE TABLE IF NOT EXISTS kan_review_settings (
+  user_id UUID PRIMARY KEY REFERENCES kan_profiles(user_id) ON DELETE CASCADE,
+  mode TEXT NOT NULL DEFAULT 'days' CHECK (mode IN ('days','sessions')),
+  intervals INTEGER[] NOT NULL DEFAULT ARRAY[1,2,3,5,7,10],
+  time_zone TEXT NOT NULL DEFAULT 'UTC',
+  completed_sessions INTEGER NOT NULL DEFAULT 0 CHECK (completed_sessions >= 0),
+  pass_remaining JSONB,
+  version BIGINT NOT NULL DEFAULT 0,
+  CHECK (cardinality(intervals)=6 AND 0 < ALL(intervals)),
+  CHECK (pass_remaining IS NULL OR jsonb_typeof(pass_remaining)='array')
+);
+CREATE TABLE IF NOT EXISTS kan_review_cards (
+  user_id UUID NOT NULL,
+  entry_id BIGINT NOT NULL,
+  level SMALLINT NOT NULL DEFAULT 1 CHECK (level BETWEEN 1 AND 6),
+  added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_grade TEXT CHECK (last_grade IS NULL OR last_grade IN ('wrong','right','easy')),
+  last_graded_at TIMESTAMPTZ,
+  last_session INTEGER,
+  due_date DATE,
+  due_session INTEGER,
+  completed_at TIMESTAMPTZ,
+  version BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id,entry_id),
+  FOREIGN KEY(user_id,entry_id) REFERENCES kan_saved_words(user_id,entry_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS kan_due_days ON kan_review_cards(user_id,due_date) WHERE completed_at IS NULL;
+CREATE INDEX IF NOT EXISTS kan_due_sessions ON kan_review_cards(user_id,due_session) WHERE completed_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS kan_history (
   user_id UUID NOT NULL REFERENCES kan_profiles(user_id) ON DELETE CASCADE,
   id BIGINT NOT NULL,
@@ -128,5 +159,17 @@ CREATE TABLE IF NOT EXISTS kan_preferences (
   traditional BOOLEAN NOT NULL DEFAULT false,
   schedule TEXT NOT NULL DEFAULT 'days',
   intervals INTEGER[] NOT NULL DEFAULT ARRAY[1,2,3,5,7,10]
+);
+
+CREATE TABLE IF NOT EXISTS kan_user_preferences (
+  user_id UUID PRIMARY KEY REFERENCES kan_profiles(user_id) ON DELETE CASCADE,
+  character_script TEXT NOT NULL DEFAULT 'simplified'
+    CHECK (character_script IN ('simplified','traditional')),
+  default_quiz_layout SMALLINT NOT NULL DEFAULT 0
+    CHECK (default_quiz_layout BETWEEN 0 AND 5),
+  default_review_layout SMALLINT NOT NULL DEFAULT 0
+    CHECK (default_review_layout BETWEEN 0 AND 5),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 COMMIT;

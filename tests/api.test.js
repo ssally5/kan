@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {PGlite} from '@electric-sql/pglite';
 import bcrypt from 'bcryptjs';
 import {createApp} from '../server/app.js';
-import {sha256} from '../server/auth.js';
+import {sha256,IDLE_SESSION_MS} from '../server/auth.js';
 
 test('Postgres schema, dictionary and authentication routes',async()=>{
   const postgres=new PGlite();
@@ -69,10 +69,17 @@ test('Postgres schema, dictionary and authentication routes',async()=>{
     const rawCookie=response.headers.get('set-cookie');
     assert.match(rawCookie,/HttpOnly/i);
     assert.match(rawCookie,/SameSite=Lax/i);
+    assert.match(rawCookie,/Expires=/i);
     const cookie=rawCookie.split(';')[0];
-    assert.deepEqual(await (await get('/api/auth/me',cookie)).json(),{
+    const meResponse=await get('/api/auth/me',cookie);
+    assert.deepEqual(await meResponse.json(),{
       username:'learner',recoveryEmail:'learner@example.com',recoveryEmailVerified:false
     });
+    assert.match(meResponse.headers.get('set-cookie'),/Expires=/i,'authenticated activity refreshes the persistent cookie');
+    const token=cookie.slice(cookie.indexOf('=')+1);
+    const sessionRow=(await db.query('SELECT created_at,expires_at FROM kan_sessions WHERE token_hash=$1',[sha256(token)])).rows[0];
+    assert.ok(Math.abs((new Date(sessionRow.expires_at)-new Date(sessionRow.created_at))-IDLE_SESSION_MS)<1500,
+      'new sessions start with a 30-day database expiry');
     const savedPost=(path,body,cookies)=>fetch(base+path,{method:'POST',headers:{'content-type':'application/json',cookie:cookies},body:JSON.stringify(body)});
     assert.equal((await savedPost('/api/saved/add',{entryId:'9007199254740999'},cookie)).status,200);
     assert.equal((await savedPost('/api/saved/add',{entryId:'9007199254740999'},cookie)).status,200);
@@ -114,13 +121,19 @@ test('Postgres schema, dictionary and authentication routes',async()=>{
     savedResponse=await get('/api/saved',cookie);
     assert.equal((await savedResponse.json()).entries.length,0);
     const put=(path,body,cookies)=>fetch(base+path,{method:'PUT',headers:{'content-type':'application/json',...(cookies?{cookie:cookies}: {})},body:JSON.stringify(body)});
+    assert.equal((await fetch(base+'/api/account/profile',{method:'PUT',headers:{'content-type':'application/json',origin:'https://evil.example',cookie},body:JSON.stringify({username:'learner'})})).status,403);
     const remove=(path,body,cookies)=>fetch(base+path,{method:'DELETE',headers:{'content-type':'application/json',cookie:cookies},body:JSON.stringify(body)});
+    await db.query("UPDATE kan_profiles SET recovery_email_verified=true WHERE username='learner'");
+    const unchanged=await put('/api/account/profile',{username:'learner',recoveryEmail:'learner@example.com'},cookie);
+    assert.equal((await unchanged.json()).recoveryEmailVerified,true);
     assert.equal((await put('/api/account/profile',{username:'learner2',recoveryEmail:''},cookie)).status,200);
+    assert.equal((await (await get('/api/auth/me',cookie)).json()).recoveryEmailVerified,false);
     assert.equal((await put('/api/account/state',{state:{folders:[{id:1,name:'Test',words:[1]}],review:{},completed:[],history:[],preferences:{traditional:false,schedule:'days',intervals:[1,2,3,5,7,10]}}},cookie)).status,200);
     const stateResponse=await get('/api/account/state',cookie);
     assert.equal(stateResponse.status,200);
     assert.equal((await put('/api/account/password',{currentPassword:'Secret-password-123',newPassword:'New-secret-123'},cookie)).status,200);
     assert.equal((await get('/api/auth/me',cookie)).status,200);
+    assert.equal(await (await get('/api/auth/me',signupCookie)).json(),null,'password change revokes other sessions but keeps the current one');
     assert.equal((await post('/api/auth/login',{username:'learner2',password:'Secret-password-123'})).status,401);
     assert.equal((await post('/api/auth/login',{username:'learner2',password:'New-secret-123'})).status,200);
     assert.equal((await remove('/api/account',{confirmation:'DELETE',password:'wrong'},cookie)).status,401);
@@ -138,6 +151,12 @@ test('Postgres schema, dictionary and authentication routes',async()=>{
     const legacyToken=legacyCookie.slice(legacyCookie.indexOf('=')+1);
     await db.query('UPDATE kan_sessions SET expires_at=now()-interval \'1 minute\' WHERE token_hash=$1',[sha256(legacyToken)]);
     assert.equal(await (await get('/api/auth/me',legacyCookie)).json(),null);
+    const guestSearch=await post('/api/dictionary/search',{query:'friend',mode:'English'},{cookie:legacyCookie});
+    assert.equal(guestSearch.status,200,'expired account cookies do not block guest dictionary use');
+    assert.match(guestSearch.headers.get('set-cookie'),/Expires=/i,'expired cookie is cleared');
+    const expiredProtected=await get('/api/saved',legacyCookie);
+    assert.equal(expiredProtected.status,401);
+    assert.match(expiredProtected.headers.get('set-cookie'),/Expires=/i);
     const deleted=await db.query("SELECT 1 FROM kan_profiles WHERE lower(username)=lower('learner2')");
     assert.equal(deleted.rows.length,0);
     const stored=await db.query("SELECT password_hash FROM kan_accounts a JOIN kan_profiles p USING(user_id) WHERE username='legacy'");

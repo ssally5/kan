@@ -255,12 +255,19 @@ vercel.json               Vercel build and API routing
 | POST | /api/auth/login | {username,password}; sets session cookie |
 | GET | /api/auth/me | Current username or null |
 | POST | /api/auth/logout | Revoke session and clear cookie |
+| GET | /api/preferences | Restore the authenticated user's display and layout preferences |
+| POST | /api/preferences/update | Partially update display and layout preferences |
 | POST | /api/quiz/count | Count matching HSK or owned-folder words |
 | POST | /api/quiz/generate | Generate a randomized quiz |
 | GET | /api/quiz/draft | Restore the authenticated user's unfinished quiz |
 | POST | /api/quiz/draft/save | Create or update a versioned quiz draft |
 | POST | /api/quiz/draft/delete | Discard a versioned quiz draft |
-| POST | /api/quiz/save-folder | Save quiz results to a new folder |
+| POST | /api/quiz/save-folder | Atomically save quiz results to an owned or new folder |
+
+Existing databases need the additive `db/migrations/001_user_preferences.sql`
+migration. It creates the preferences table if needed and copies legacy
+character preferences without replacing existing rows. Review scheduling
+continues to use `kan_review_settings`. Guest preferences stay in memory.
 
 ## Scope and remaining work
 
@@ -275,8 +282,8 @@ vercel.json               Vercel build and API routing
 - OCR and full-context segmentation are not added; image preview and the
   original known-word segmentation are still present. Random HSK quizzes
   select dictionary entries from the database.
-- Password recovery, verification, credential editing, account deletion and
-  production-grade account lifecycle features remain future work.
+- Password recovery and email verification require an email delivery service
+  and are not currently available.
 - Session/login throttling lives in PostgreSQL. Before a wider public launch,
   add abuse monitoring, dictionary endpoint limits, recovery, security audits,
   and scheduled cleanup. Periodically remove expired sessions and old
@@ -286,3 +293,12 @@ vercel.json               Vercel build and API routing
 - No live database, actual credentials, or source data were included. Test
   actual imported records, existing accounts and Vercel hosting before
   retiring Supabase.
+
+# Spaced review sessions
+
+Session intervals count completed review passes. A pass uses a saved snapshot
+of eligible cards, so enrolling new words does not add cards to a pass already
+in progress. Graded cards leave that snapshot immediately, and finishing the
+last card advances the session counter once. If no card is eligible, the
+review page offers an explicit **Advance empty pass** control; using it advances
+exactly one session. Opening or refreshing the page never advances sessions.

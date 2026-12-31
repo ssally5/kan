@@ -20,14 +20,17 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
       {id:'9007199254740999',simplified:'学习',traditional:'學習',pinyin:'xué xí',definitions:['to study'],hsk_level:1},
       {id:'2',simplified:'朋友',traditional:'朋友',pinyin:'péng you',definitions:['friend'],hsk_level:1}
     ];
-    let draft=null,savedFolder=null,version=0;
+    let draft=null,savedFolder=null,version=0,failSave=true;
+    const folders=[];
     const fetchMock=async(url,options)=>{
       const body=options.body && JSON.parse(options.body);
       let data=null;
       if(url==='/api/auth/me')data={username:'learner'};
+      if(url==='/api/preferences')data={characterScript:'simplified',defaultQuizLayout:0,defaultReviewLayout:0};
       if(url==='/api/account/state')data={review:{},completed:[],history:[],preferences:null};
       if(url.startsWith('/api/saved?'))data={entries:[]};
-      if(url==='/api/folders')data=[];
+      if(url==='/api/folders')data=folders;
+      if(url==='/api/folders/contents')data={entries:[]};
       if(url==='/api/quiz/count')data={available:2};
       if(url==='/api/quiz/generate')data={available:2,entries};
       if(url==='/api/quiz/draft')data=draft && {...draft,entries};
@@ -36,7 +39,12 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
         data={quizId:draft.quizId,version:draft.version};
       }
       if(url==='/api/quiz/draft/delete'){draft=null;data={ok:true};}
-      if(url==='/api/quiz/save-folder'){savedFolder=body;data={folderId:'folder'};}
+      if(url==='/api/quiz/save-folder'){
+        if(failSave){failSave=false;return {ok:false,status:500,json:async()=>({error:'Save failed.'})};}
+        savedFolder=body;
+        if(body.name)folders.push({folderId:'00000000-0000-4000-8000-000000000003',name:body.name,word_count:1});
+        data={folderId:folders[0].folderId,name:folders[0].name,added:body.ids.length,alreadyPresent:0};
+      }
       return {ok:true,status:200,json:async()=>data};
     };
     const open=()=>{
@@ -75,11 +83,67 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
       assert.equal(draft,null);
       assert.match(q('#content').textContent,/50%/);
       q('[data-action="save-results:missed"]').click();
-      q('#folder-name').value='Missed words';
+      await wait(()=>q('#result-folder-name'));
+      q('#result-folder-name').value='Missed words';
+      q('#result-folder-name').dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+      q('[data-action=commit-results]').click();
+      await wait(()=>q('#result-save-error')?.textContent.includes('Save failed'));
+      assert.match(q('#content').textContent,/Quiz Results/);
       q('[data-action=commit-results]').click();
       await wait(()=>savedFolder!==null);
       assert.deepEqual(savedFolder,{name:'Missed words',ids:['9007199254740999']});
+      await wait(()=>!q('#result-folder'));
+      savedFolder=null;
+      q('[data-action="save-results:all"]').click();
+      await wait(()=>q('#result-folder'));
+      q('#result-folder').value=folders[0].folderId;
+      q('#result-folder').dispatchEvent(new dom.window.Event('change',{bubbles:true}));
+      q('[data-action=commit-results]').click();
+      await wait(()=>savedFolder!==null);
+      assert.deepEqual(savedFolder,{folderId:folders[0].folderId,ids:['9007199254740999','2']});
     } finally {dom.window.close();}
+  });
+  await t.test('guest can sign in and continue saving completed results',async()=>{
+    const guest=new JSDOM('<div id="app"></div><div id="modal"></div><div id="toast"></div>',{
+      url:'http://localhost:5173',runScripts:'outside-only',pretendToBeVisual:true
+    });
+    const w=guest.window, q=selector=>w.document.querySelector(selector);
+    const entry={id:'2',simplified:'学校',traditional:'學校',pinyin:'xué xiào',definitions:['school'],hsk_level:1};
+    w.fetch=async(url)=>{
+      let data=null;
+      if(url==='/api/auth/login')data={username:'learner'};
+      if(url==='/api/preferences')data={characterScript:'traditional',defaultQuizLayout:0,defaultReviewLayout:0};
+      if(url==='/api/account/state')data={history:[],historyAvailable:false};
+      if(url.startsWith('/api/saved?'))data={entries:[]};
+      if(url==='/api/folders')data=[];
+      if(url==='/api/quiz/count')data={available:1};
+      if(url==='/api/quiz/generate')data={available:1,entries:[entry]};
+      return {ok:true,status:200,json:async()=>data};
+    };
+    const wait=async predicate=>{
+      for(let i=0;i<200 && !predicate();i++)await new Promise(resolve=>setTimeout(resolve,10));
+      assert.ok(predicate(),'Expected guest save continuation');
+    };
+    try {
+      w.eval(source);
+      await wait(()=>q('[data-nav=quiz]'));
+      q('[data-nav=quiz]').click();
+      await wait(()=>q('[data-action=start-quiz]'));
+      q('[data-action=start-quiz]').click();
+      await wait(()=>q('[data-action="grade:Wrong"]'));
+      q('[data-action="grade:Wrong"]').click();
+      await wait(()=>q('[data-action="save-results:missed"]'));
+      q('[data-action="save-results:missed"]').click();
+      q('[data-action=auth-login]').click();
+      q('#account-username').value='learner';
+      q('#account-password').value='strong-password';
+      q('#auth-form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
+      await wait(()=>q('#result-folder'));
+      assert.match(q('#content').textContent,/Quiz Results/);
+      assert.match(q('#content').textContent,/學校/);
+      assert.match(q('#modal').textContent,/Save 1 word/);
+      assert.equal(q('#result-folder').value,'new');
+    } finally {guest.window.close();}
   });
   const {window:w}=dom;
   const entries=[
@@ -132,6 +196,11 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
     await wait(()=>q('#content').textContent.includes('Quiz Results'));
     assert.match(q('#content').textContent,/100%/);
     assert.match(q('#content').textContent,/2 QUESTIONS/);
+    assert.equal(q('[data-action="save-results:missed"]').disabled,true);
+    click('[data-action="save-results:all"]');
+    assert.match(q('#modal').textContent,/Sign in required/);
+    click('[data-action=close]');
+    assert.match(q('#content').textContent,/Quiz Results/);
     click('[data-action=missed]');
     assert.match(q('#toast').textContent,/No missed words/);
     click('[data-action=again]');

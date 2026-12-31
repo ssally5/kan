@@ -45,6 +45,14 @@
       "destination": "/api/index?route=account"
     },
     {
+      "source": "/api/preferences",
+      "destination": "/api/index?route=preferences"
+    },
+    {
+      "source": "/api/preferences/update",
+      "destination": "/api/index?route=preferences/update"
+    },
+    {
       "source": "/api/saved",
       "destination": "/api/index?route=saved"
     },
@@ -111,6 +119,42 @@
     {
       "source": "/api/quiz/save-folder",
       "destination": "/api/index?route=quiz/save-folder"
+    },
+    {
+      "source": "/api/review/settings",
+      "destination": "/api/index?route=review/settings"
+    },
+    {
+      "source": "/api/review/dashboard",
+      "destination": "/api/index?route=review/dashboard"
+    },
+    {
+      "source": "/api/review/enroll",
+      "destination": "/api/index?route=review/enroll"
+    },
+    {
+      "source": "/api/review/enroll-folders",
+      "destination": "/api/index?route=review/enroll-folders"
+    },
+    {
+      "source": "/api/review/remove",
+      "destination": "/api/index?route=review/remove"
+    },
+    {
+      "source": "/api/review/due",
+      "destination": "/api/index?route=review/due"
+    },
+    {
+      "source": "/api/review/grade",
+      "destination": "/api/index?route=review/grade"
+    },
+    {
+      "source": "/api/review/advance-empty",
+      "destination": "/api/index?route=review/advance-empty"
+    },
+    {
+      "source": "/api/review/completed",
+      "destination": "/api/index?route=review/completed"
     }
   ]
 }

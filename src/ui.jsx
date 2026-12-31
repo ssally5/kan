@@ -11,7 +11,7 @@ export function Button({action, className='', children}) {
 
 // The dictionary home page is native React. The controller owns the
 // debounced requests and updates the results island without remounting input.
-export function SearchPage({query,mode,results,paths,authenticated,due,saved,completed}) {
+export function SearchPage({query,mode,results,paths,authenticated,due,saved,completed,traditional}) {
   return <>
     <div className="heading"><h1>Search</h1></div>
     <div className="searchbox">
@@ -21,7 +21,7 @@ export function SearchPage({query,mode,results,paths,authenticated,due,saved,com
         {['Auto','English','Pinyin'].map(x=><option key={x}>{x}</option>)}
       </select>
     </div>
-    <div className="hint">Examples: {['学习','peng you','discover','今天我们一起去学校'].map(q=><button key={q} data-query={q}>{q}</button>)}</div>
+    <div className="hint">Examples: {(traditional?['學習','peng you','discover','今天我們一起去學校']:['学习','peng you','discover','今天我们一起去学校']).map(q=><button key={q} data-query={q}>{q}</button>)}</div>
     <div className="columns">
       <section>
         <div className="sectiontitle"><h2 id="results-title">{query?'Search results':'Dictionary'}</h2></div>

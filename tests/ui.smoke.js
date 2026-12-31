@@ -15,15 +15,22 @@ test('Built React UI, dictionary and temporary study interactions',async()=>{
   });
   const {window:w}=dom;
   let authenticated=false;
+  let signupCalls=0,searchCalls=0,historyWrites=0;
+  let preferences={characterScript:'simplified',defaultQuizLayout:0,defaultReviewLayout:0};
   const folders=[];
   w.fetch=async(url,options)=>{
     let data=null;
-    if(url==='/api/dictionary/search') data=[{id:'99',simplified:'学习',traditional:'學習',pinyin:'xué xí',definitions:['to study','to learn'],hsk_level:1}];
-    if(url==='/api/auth/signup') {authenticated=true;data={username:'learner'};}
+    if(url==='/api/dictionary/search') {searchCalls++;data=[{id:'99',simplified:'学习',traditional:'學習',pinyin:'xué xí',definitions:['to study','to learn'],hsk_level:1}];}
+    if(url==='/api/auth/signup') {signupCalls++;authenticated=true;data={username:'learner'};}
     if(url==='/api/auth/login') {authenticated=true;data={username:'learner'};}
     if(url==='/api/auth/me') data=authenticated?{username:'learner'}:null;
     if(url==='/api/auth/logout') {authenticated=false;data={ok:true};}
-    if(url==='/api/account/state') data={review:{},completed:[],history:[],preferences:null};
+    if(url==='/api/preferences') data={...preferences};
+    if(url==='/api/preferences/update') {preferences={...preferences,...JSON.parse(options.body)};data={...preferences};}
+    if(url==='/api/account/state') {
+      if(options?.method==='PUT')historyWrites++;
+      data={review:{},completed:[],history:[],historyAvailable:true,preferences:null};
+    }
     if(url.startsWith('/api/saved?')) data={entries:[]};
     if(url==='/api/folders') data=folders;
     if(url==='/api/folders/create') {
@@ -50,19 +57,51 @@ test('Built React UI, dictionary and temporary study interactions',async()=>{
     await wait(()=>q('#search'));
     fill('#search','学习');
     await wait(()=>q('#results .wordrow'));
+    const originalSearchCalls=searchCalls;
+    click('[data-nav=settings]');
+    q('#script').value='traditional';q('#script').dispatchEvent(new w.Event('change',{bubbles:true}));
+    click('[data-nav=search]');
+    assert.equal(q('#search').value,'学习');
+    assert.match(q('#results .han').textContent,/學習/);
+    assert.equal(searchCalls,originalSearchCalls);
     click('#results .wordrow');
     assert.match(q('#modal').textContent,/to study; to learn/);
     click('[data-action=close]');
     click('[data-action=auth-login]');
+    click('[data-password-toggle=account-password]');
+    assert.equal(q('#account-password').type,'text');
+    assert.equal(q('[data-password-toggle=account-password]').getAttribute('aria-label'),'Hide password');
     click('[data-action=auth-signup]');
-    fill('#account-username','learner');fill('#account-password','strong-password');
+    fill('#account-username','learner');fill('#account-password','strong-password');fill('#confirm-password','different-password');
+    q('#auth-form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
+    assert.equal(signupCalls,0);
+    assert.equal(q('#confirm-password-error').textContent,'Passwords do not match.');
+    assert.equal(q('#confirm-password-error').hidden,false);
+    click('[data-password-toggle=confirm-password]');
+    assert.equal(q('#confirm-password').type,'text');
+    assert.equal(q('#account-password').type,'password');
+    fill('#confirm-password','strong-password');
+    assert.equal(q('#confirm-password-error').hidden,true);
     q('#auth-form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
     await wait(()=>q('.account')?.textContent.includes('learner'));
+    click('[data-nav=settings]');
+    q('#script').value='traditional';q('#script').dispatchEvent(new w.Event('change',{bubbles:true}));
+    q('#default-quiz-layout').value='4';q('#default-quiz-layout').dispatchEvent(new w.Event('change',{bubbles:true}));
+    q('#default-review-layout').value='5';q('#default-review-layout').dispatchEvent(new w.Event('change',{bubbles:true}));
+    await wait(()=>preferences.defaultQuizLayout===4&&preferences.defaultReviewLayout===5);
+    assert.equal(preferences.characterScript,'traditional');
+    click('[data-nav=search]');
+    click('#results .wordrow');
+    await wait(()=>historyWrites>0,3000);
+    click('[data-action=close]');
     click('[data-nav=saved]');
     click('[data-action=new-folder]');fill('#folder-name','Test folder');click('[data-action=create-folder]');
     await wait(()=>q('#content').textContent.includes('Test folder'));
     assert.match(q('#content').textContent,/Test folder/);
+    click('[data-nav=review]');
+    assert.equal(q('#review-layout').value,'5');
     click('[data-nav=quiz]');
+    assert.equal(q('#quiz-layout').value,'4');
     assert.equal(q('#quiz-source').options.length,2);
     click('[data-action=start-quiz]');
     await wait(()=>q('[data-action="grade:Right"]'));

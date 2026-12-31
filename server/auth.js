@@ -6,7 +6,8 @@ const scryptAsync = promisify(scrypt);
 const SCRYPT_OPTS = { N: 32768, r: 8, p: 1, maxmem: 64*1024*1024 };
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 export const COOKIE = 'kan_session';
-const SESSION_MS = 7 * 24 * 60 * 60 * 1000;
+export const IDLE_SESSION_MS = 30 * 24 * 60 * 60 * 1000;
+export const ABSOLUTE_SESSION_MS = 90 * 24 * 60 * 60 * 1000;
 const error = (status, message) => Object.assign(new Error(message), {status});
 export const cookieOptions = () => ({ httpOnly:true, sameSite:'lax', secure:process.env.NODE_ENV === 'production' || !!process.env.VERCEL, path:'/' });
 
@@ -55,8 +56,10 @@ export async function signup(db, {username,password,recoveryEmail}) {
     await client.query('INSERT INTO kan_profiles(user_id,username,recovery_email,recovery_email_verified) VALUES ($1,$2,$3,false)', [userId,username,recoveryEmail || null]);
     await client.query('INSERT INTO kan_accounts(user_id,password_hash) VALUES ($1,$2)', [userId,hash]);
     const token = randomBytes(32).toString('base64url');
-    const expiry = new Date(Date.now()+SESSION_MS);
-    await client.query('INSERT INTO kan_sessions(token_hash,user_id,expires_at) VALUES ($1,$2,$3)', [sha256(token),userId,expiry]);
+    const {rows:sessionRows}=await client.query(`INSERT INTO kan_sessions(token_hash,user_id,expires_at)
+      VALUES($1,$2,now()+($3::double precision*interval '1 millisecond')) RETURNING expires_at`,
+      [sha256(token),userId,IDLE_SESSION_MS]);
+    const expiry=sessionRows[0].expires_at;
     await client.query('COMMIT');
     return {token,expiry,session:{username,recoveryEmail:recoveryEmail || null,recoveryEmailVerified:false}};
   } catch (err) {
@@ -74,8 +77,10 @@ export async function login(db, {username,password}) {
   const valid = await verifyPassword(password, user?.password_hash || dummyHash);
   if (!user || !valid) throw error(401, 'Incorrect username or password.');
   const token = randomBytes(32).toString('base64url');
-  const expiry = new Date(Date.now()+SESSION_MS);
-  await db.query('INSERT INTO kan_sessions(token_hash,user_id,expires_at) VALUES ($1,$2,$3)', [sha256(token),user.user_id,expiry]);
+  const {rows:sessionRows}=await db.query(`INSERT INTO kan_sessions(token_hash,user_id,expires_at)
+    VALUES($1,$2,now()+($3::double precision*interval '1 millisecond')) RETURNING expires_at`,
+    [sha256(token),user.user_id,IDLE_SESSION_MS]);
+  const expiry=sessionRows[0].expires_at;
   return {token, expiry, session:{
     username:user.username,
     recoveryEmail:user.recovery_email,
@@ -85,15 +90,24 @@ export async function login(db, {username,password}) {
 
 export async function session(db, token) {
   if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
-  const {rows} = await db.query(`SELECT p.user_id,p.username,p.recovery_email,p.recovery_email_verified
-    FROM kan_sessions s JOIN kan_profiles p USING(user_id)
-    WHERE s.token_hash=$1 AND s.expires_at>now()`, [sha256(token)]);
+  const {rows} = await db.query(`UPDATE kan_sessions s
+    SET expires_at=LEAST(
+      s.created_at+($3::double precision*interval '1 millisecond'),
+      GREATEST(s.expires_at,now()+($2::double precision*interval '1 millisecond'))
+    )
+    FROM kan_profiles p JOIN kan_accounts a USING(user_id)
+    WHERE s.token_hash=$1 AND p.user_id=s.user_id
+      AND s.expires_at>now()
+      AND s.created_at+($3::double precision*interval '1 millisecond')>now()
+    RETURNING p.user_id,p.username,p.recovery_email,p.recovery_email_verified,s.expires_at`,
+    [sha256(token),IDLE_SESSION_MS,ABSOLUTE_SESSION_MS]);
   if (!rows[0]) return null;
   return {
     userId:rows[0].user_id,
     username:rows[0].username,
     recoveryEmail:rows[0].recovery_email,
-    recoveryEmailVerified:rows[0].recovery_email_verified
+    recoveryEmailVerified:rows[0].recovery_email_verified,
+    expiresAt:rows[0].expires_at
   };
 }
 export async function logout(db, token) {
@@ -117,7 +131,7 @@ export async function updateProfile(db, account, {username,recoveryEmail}) {
     const {rows} = await client.query('SELECT recovery_email FROM kan_profiles WHERE user_id=$1 FOR UPDATE',[account.userId]);
     if (!rows.length) throw error(401,'Your session has expired. Please sign in again.');
     const oldEmail = rows[0].recovery_email;
-    const emailChanged = (oldEmail || '') !== (email || null);
+    const emailChanged = (oldEmail || '') !== email;
     await client.query(`UPDATE kan_profiles
       SET username=$2,recovery_email=$3,recovery_email_verified=CASE WHEN $4 THEN false ELSE recovery_email_verified END,updated_at=now()
       WHERE user_id=$1`,[account.userId,nextUsername,email || null,emailChanged]);
@@ -132,6 +146,7 @@ export async function updateProfile(db, account, {username,recoveryEmail}) {
 
 export async function changePassword(db, account, currentPassword, newPassword, currentToken) {
   if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) throw error(400,'Enter a valid password (8–128 characters for new accounts).');
+  if (typeof currentPassword !== 'string' || !currentPassword.length || currentPassword.length > 128) throw error(401,'Incorrect current password.');
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -151,6 +166,7 @@ export async function changePassword(db, account, currentPassword, newPassword, 
 }
 
 export async function deleteAccount(db, account, password) {
+  if (typeof password !== 'string' || !password.length || password.length > 128) throw error(401,'Incorrect current password.');
   const client = await db.connect();
   try {
     await client.query('BEGIN');

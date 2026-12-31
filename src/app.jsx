@@ -3,7 +3,7 @@ import {createRoot} from 'react-dom/client';
 import {flushSync} from 'react-dom';
 import {AppShell, SearchPage, LegacyPage} from './ui.jsx';
 import './styles.css';
-import { accountForm, optionalRecoveryEmail } from './account.js';
+import { accountForm, passwordInput } from './account.js';
 import {words, layouts, freshState} from './data.js';
 import {searchDictionary} from './dictionary-service.js';
 import {
@@ -20,6 +20,8 @@ import {
 import {getSavedWords,addSavedWord,removeSavedWord} from './saved-service.js';
 import {listFolders,createFolder,renameFolder,deleteFolders,getFolderContents,updateFolderMemberships,removeFolderMembership} from './folder-service.js';
 import {countQuiz,generateQuiz,getQuizDraft,saveQuizDraft,deleteQuizDraft,saveQuizFolder} from './quiz-service.js';
+import {getReviewDashboard,enrollReviewWords,enrollReviewFolders,removeReviewWord,gradeReviewWord,saveReviewSettings,getDueReviewCards,advanceEmptyReviewSession} from './review-service.js';
+import {getPreferences,updatePreferences} from './preferences-service.js';
 const $ = s => document.querySelector(s), esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 const paths = {
   search:'<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',
@@ -35,7 +37,7 @@ const paths = {
   menu:'<path d="M4 6h16M4 12h16M4 18h16"/>'
 };
 const icon = n => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${paths[n] || paths.book}</svg>`;
-let searchRequest = 0, searchTimer = null, remoteSearchHTML = null;
+let searchRequest = 0, searchTimer = null, remoteSearchIndices = null, remoteSearchError = '';
 let signedInUsername = null;
 let authRestoring = true;
 let savedEntries = [];
@@ -45,6 +47,12 @@ let folderContents=[];
 let quizBusy=false, quizCountRequest=0, pendingQuizStart=null, quizDraftKnown=false, lastQuizGradeAt=0;
 let accountRecoveryEmail = '';
 let accountRecoveryEmailVerified = false;
+let reviewDashboard=null,pendingReviewSettings=null;
+const defaultPreferences=()=>({characterScript:'simplified',defaultQuizLayout:0,defaultReviewLayout:0});
+let preferences=defaultPreferences(), savedPreferences=defaultPreferences(), preferenceEpoch=0, preferenceQueue=Promise.resolve(), preferenceRevision={};
+let preferenceError='';
+let pendingGuestResultSave=null, resultSaveBusy=false;
+let legacyHistoryAvailable=false, historySaveTimer;
 
 const accountLabel = () =>
   signedInUsername ? esc(signedInUsername) : 'Guest';
@@ -56,7 +64,6 @@ let state = freshState(),
   folder = 'all',
   selectedFolders = new Set(),
   selecting = false,
-  traditional = false,
   intervals = [1, 2, 3, 5, 7, 10],
   schedule = 'days',
   quiz = null,
@@ -70,7 +77,11 @@ let state = freshState(),
   activeLayout = 0,
   sessionNumber = 0,
   pendingSave = null;
-const ch = w => traditional ? w.tr:w.ch, dueIds = () => Object.keys(state.review).map(Number).filter(id => state.review[id].due <= (schedule === 'days' ? Date.now():sessionNumber));
+const displayChinese=(w,script=preferences.characterScript)=>{
+  const simplified=w?.simplified || w?.ch || '', traditionalForm=w?.traditional || w?.tr || '';
+  return script==='traditional' ? traditionalForm || simplified : simplified || traditionalForm;
+};
+const ch = w => displayChinese(w), dueIds = () => Object.keys(state.review).map(Number).filter(id => schedule==='days' ? (!state.review[id].due || String(state.review[id].due)<=new Intl.DateTimeFormat('en-CA').format(new Date())) : (reviewDashboard?.passRemaining ? reviewDashboard.passRemaining.includes(String(state.review[id].dbId)) : (!state.review[id].due || Number(state.review[id].due)<=sessionNumber+1)));
 const btn = (text, action, cls = '') => `<button class="${cls}" data-action="${action}">${text}</button>`;
 function toast(t) {
   $('#toast').textContent = t;
@@ -106,12 +117,12 @@ const navs = [['search', 'Search'], ['saved', 'Saved Words'], ['review', 'Spaced
 const root = createRoot($('#app'));
 let renderNumber = 0;
 function render() {
-  const isSearch = !quiz && page === 'search';
+  const isSearch = page === 'search' && !(preferenceError && signedInUsername);
   flushSync(() => root.render(
     <AppShell key={++renderNumber} page={page} navs={navs} paths={paths}
-      authenticated={!!signedInUsername} username={signedInUsername} traditional={traditional} due={dueIds().length}>
+      authenticated={!!signedInUsername} username={signedInUsername} traditional={preferences.characterScript==='traditional'} due={dueIds().length}>
       {isSearch
-        ? <SearchPage query={query} mode={mode} results={remoteSearchHTML} paths={paths}
+        ? <SearchPage query={query} mode={mode} results={remoteSearchIndices !== null || remoteSearchError ? searchResults() : null} paths={paths} traditional={preferences.characterScript==='traditional'}
           authenticated={!!signedInUsername} due={dueIds().length} saved={state.saved.size} completed={state.completed.length}/>
         : <LegacyPage html={content()}/>}
     </AppShell>
@@ -119,19 +130,20 @@ function render() {
   bindInputs();
   // If navigating back during an in-flight search, restart it against the
   // newly rendered results element.
-  if (isSearch && query.trim() && remoteSearchHTML === null) scheduleDictionarySearch();
+  if (isSearch && query.trim() && remoteSearchIndices === null && !remoteSearchError) scheduleDictionarySearch();
 }
 
 function content() {
   if(authRestoring && page !== 'search') return `<div class="card empty"><h2>Restoring account…</h2></div>`;
-  if(quiz)return quizView();
+  if(preferenceError && signedInUsername)return `<div class="card empty"><h2>Could not restore preferences</h2><p>${esc(preferenceError)}</p>${btn('Retry','retry-preferences','primary')} ${btn('Sign out','signout')}</div>`;
+  if(quiz && (quiz.review ? page==='review' : page==='quiz'))return quizView();
   switch(page) {
     case'search':
       return '';
     case'saved':
       return savedPage();
     case'review':
-      return reviewPage();
+      return liveReviewPage();
     case'quiz':
       return quizSetup();
     case'scan':
@@ -144,12 +156,17 @@ function content() {
 }
 const normalize = s => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f\s1-5]/g, '');
 function searchResults() {
-  return remoteSearchHTML ?? '<div class="card empty">Enter Chinese, pinyin, or English to search.</div>';
+  if(remoteSearchError)return `<div class="card empty">${esc(remoteSearchError)}</div>`;
+  if(remoteSearchIndices===null)return '<div class="card empty">Enter Chinese, pinyin, or English to search.</div>';
+  return remoteSearchIndices.length ? wordlist(remoteSearchIndices,mode==='Auto' ?
+    (/[\u3400-\u9fff]/.test(query) ? 'Chinese' : 'Pinyin') : mode) :
+    '<div class="card empty">No dictionary matches found.</div>';
 }
 function scheduleDictionarySearch() {
   clearTimeout(searchTimer);
   const ticket = ++searchRequest;
-  remoteSearchHTML = null;
+  remoteSearchIndices = null;
+  remoteSearchError = '';
   const results = $('#results');
   if (!results) return;
   if (!query.trim()) {
@@ -172,26 +189,24 @@ function scheduleDictionarySearch() {
         }
         return index;
       });
-      remoteSearchHTML = indices.length ? wordlist(indices, mode === 'Auto' ?
-        (/[\u3400-\u9fff]/.test(query) ? 'Chinese' : 'Pinyin') : mode) :
-        '<div class="card empty">No dictionary matches found.</div>';
-      $('#results').innerHTML = remoteSearchHTML;
+      remoteSearchIndices = indices;
+      $('#results').innerHTML = searchResults();
     } catch (error) {
       if (ticket !== searchRequest || page !== 'search') return;
-      remoteSearchHTML = `<div class="card empty">${esc(error.message)}</div>`;
-      $('#results').innerHTML = remoteSearchHTML;
+      remoteSearchError = error.message || 'Could not search the dictionary.';
+      $('#results').innerHTML = searchResults();
     }
   }, 250);
 }
 function tokens(text, origin = 'Chinese') {
   let out = '',
     i = 0,
-    sorted = [...words].sort((a, b) => b.ch.length - a.ch.length);
+    sorted = [...words].flatMap(w=>[w.ch,w.tr].filter(Boolean).map(text=>({w,text}))).sort((a,b)=>b.text.length-a.text.length);
   while(i < text.length) {
-    let w = sorted.find(w => text.startsWith(w.ch, i) || text.startsWith(w.tr, i));
-    if(w) {
-      out+=`<button data-word="${w.id}" data-origin="${origin}">${esc(ch(w))}</button>`;
-      i+=w.ch.length
+    let match = sorted.find(item => text.startsWith(item.text, i));
+    if(match) {
+      out+=`<button data-word="${match.w.id}" data-origin="${origin}">${esc(match.text)}</button>`;
+      i+=match.text.length
     }else{
       out+=esc(text[i]);
       i++
@@ -204,12 +219,14 @@ function openWord(id, origin = 'Chinese', nested = false) {
   detailStack.push({id, origin});
   if(signedInUsername) {
     state.history = state.history.filter(x => x.id !== id);
-    state.history.unshift({id, origin})
+    state.history.unshift({id, origin});
+    persistHistory();
   }
   const w = words[id];
   const dbId=w.dbId ? String(w.dbId):null;
   const saved=dbId && state.saved.has(dbId);
-  modal(`${detailStack.length > 1 ? btn('← Back to previous word', 'detail-back', 'ghost small'):''}<div class="detailhan">${esc(ch(w))}</div><div class="row spread"><span class="pinyin" style="font-size:18px">${esc(w.py)}</span><span class="hsk">${w.hsk ? 'HSK ' + w.hsk : 'HSK level unavailable'}</span></div><div class="muted">${traditional ? 'Simplified: ' + esc(w.ch):'Traditional: ' + esc(w.tr)}</div><div class="detaildefs">${esc(w.en)}</div>${w.ex ? `<div class="eyebrow">IN CONTEXT</div><div class="example">${tokens(w.ex, origin)}<span class="muted">${esc(w.translation)}</span></div>` : ''}<div class="toolbar">${dbId ? btn(saved?'Manage saved word':'＋ Save word', 'save-panel:' + id, 'primary full'):''}</div>`)
+  const isTraditional=preferences.characterScript==='traditional', alternate=isTraditional?w.ch:w.tr;
+  modal(`${detailStack.length > 1 ? btn('← Back to previous word', 'detail-back', 'ghost small'):''}<div class="detailhan">${esc(ch(w))}</div><div class="row spread"><span class="pinyin" style="font-size:18px">${esc(w.py)}</span><span class="hsk">${w.hsk ? 'HSK ' + w.hsk : 'HSK level unavailable'}</span></div>${alternate && alternate!==ch(w)?`<div class="muted">${isTraditional?'Simplified':'Traditional'}: ${esc(alternate)}</div>`:''}<div class="detaildefs">${esc(w.en)}</div>${w.ex ? `<div class="eyebrow">IN CONTEXT</div><div class="example">${tokens(w.ex, origin)}<span class="muted">${esc(w.translation)}</span></div>` : ''}<div class="toolbar">${dbId ? btn(saved?'Manage saved word':'＋ Save word', 'save-panel:' + id, 'primary full'):''}</div>`)
 }
 async function savePanel(id) {
   if(!signedInUsername) {
@@ -232,18 +249,22 @@ function savedPage() {
     const index=dictionaryIdToIndex.get(String(entry.id));
     return index===undefined ? null : {entry,index};
   }).filter(Boolean);
-  const body=savedLoading ? `<div class="card empty">Loading saved words…</div>` : savedError ? `<div class="card empty">${esc(savedError)}</div>` : !allRows.length ? `<div class="card empty">${icon('saved')}<h2>No saved words yet</h2><p>Save a dictionary result to see it here.</p></div>` : `<div class="card wordlist">${allRows.map(({entry,index})=>`<button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(traditional?entry.traditional:entry.simplified)}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>`).join('')}</div>`;
+  const body=savedLoading ? `<div class="card empty">Loading saved words…</div>` : savedError ? `<div class="card empty">${esc(savedError)}</div>` : !allRows.length ? `<div class="card empty">${icon('saved')}<h2>No saved words yet</h2><p>Save a dictionary result to see it here.</p></div>` : `<div class="card wordlist">${allRows.map(({entry,index})=>`<button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>`).join('')}</div>`;
   const unorganizedRows=savedEntries.filter(entry=>!state.folders.some(f=>f.words.includes(dictionaryIdToIndex.get(String(entry.id)))));
-  const unorganizedBody=!unorganizedRows.length?`<div class="card empty">No unorganized saved words.</div>`:`<div class="card wordlist">${unorganizedRows.map(entry=>{const index=dictionaryIdToIndex.get(String(entry.id));return `<button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(traditional?entry.traditional:entry.simplified)}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>`}).join('')}</div>`;
-  const folderBody=!folderContents.length?`<div class="card empty">This folder has no saved words.</div>`:`<div class="card wordlist">${folderContents.map(entry=>{let index=dictionaryIdToIndex.get(String(entry.id));return `<div class="row"><button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(traditional?entry.traditional:entry.simplified)}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>${btn('Remove from folder','remove-from-folder:'+entry.id,'danger small')}</div>`}).join('')}</div>`;
+  const unorganizedBody=!unorganizedRows.length?`<div class="card empty">No unorganized saved words.</div>`:`<div class="card wordlist">${unorganizedRows.map(entry=>{const index=dictionaryIdToIndex.get(String(entry.id));return `<button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>`}).join('')}</div>`;
+  const folderBody=!folderContents.length?`<div class="card empty">This folder has no saved words.</div>`:`<div class="card wordlist">${folderContents.map(entry=>{let index=dictionaryIdToIndex.get(String(entry.id));return `<div class="row"><button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>${btn('Remove from folder','remove-from-folder:'+entry.id,'danger small')}</div>`}).join('')}</div>`;
   const viewBody=folder==='all'?body:folder==='unorganized'?unorganizedBody:folderBody;
   return heading('Saved Words') + (!signedInUsername ? protectedPage():`<div class="toolbar">${btn('All saved words · ' + savedEntries.length, 'folder:all', folder === 'all' ? 'primary':'')}${btn('Unorganized', 'folder:unorganized', folder === 'unorganized' ? 'primary':'')}<span style="flex:1"></span>${btn(selecting ? 'Done selecting':'Select folders', 'select-folders')}${btn('＋ New folder', 'new-folder')}</div><div class="grid">${state.folders.map(f => `<button class="card folder ${selectedFolders.has(f.id) ? 'primary':''}" data-action="folder:${f.id}">${icon('folder')} ${selecting ? (selectedFolders.has(f.id) ? '☑':'☐'):''}<strong>${esc(f.name)}</strong><small>${f.wordCount||0} words</small></button>`).join('')}</div>${selecting ? `<div class="toolbar"><span>${selectedFolders.size} selected</span>${btn('Add to review', 'bulk-review')}${btn('Quiz words', 'bulk-quiz')}${btn('Delete folders', 'bulk-delete', 'danger')}</div>`:''}<div class="sectiontitle space"><h2>${esc(title)} <span>· ${folder==='all'?savedEntries.length:folder==='unorganized'?unorganizedRows.length:folderContents.length} words</span></h2>${typeof folder==='string' && folder!=='all' && folder!=='unorganized'?`<div>${btn('Rename','rename-folder','small')}${btn('Delete','delete-folder','small danger')}</div>`:''}</div>${viewBody}`)
 }
-function reviewPage() {
-  return heading('Spaced Review') + (!signedInUsername ? protectedPage():`<div class="card study"><div class="row spread"><div><h2>${dueIds().length} words due for review</h2><p>Overdue words remain available for review.</p></div><div><label for="review-count">Words this time</label><input id="review-count" type="number" min="1" max="${Math.max(1, dueIds().length)}" value="${Math.max(1, dueIds().length)}" style="width:85px"></div></div>${btn(dueIds().length ? 'Start review →':'Review early', 'start-review', 'primary')}</div><div class="toolbar">${btn('＋ Add words or folders', 'add-backlog')}${btn('Manage backlog', 'manage-backlog')}${btn('Completed backlog · ' + state.completed.length, 'completed')}</div><div class="sectiontitle"><h2>Review levels</h2><span>${schedule === 'days' ? 'Calendar days':'Review sessions'}</span></div><div class="levels">${intervals.map((n, i) => `<div class="card level"><small>LEVEL ${i + 1}</small><strong>${Object.values(state.review).filter(x => x.level === i).length}</strong><small>${n} ${schedule}</small></div>`).join('')}</div><div class="notice">Wrong returns to Level 1. Right repeats the current interval. Easy advances a level. Graduation follows a successful final-interval review.</div><label for="review-layout">Flashcard layout</label>${layoutSelect('review-layout')}<div class="stats"><div><strong>${Object.keys(state.review).length}</strong><small>active words</small></div><div><strong>${state.completed.length}</strong><small>completed words</small></div></div>`)
+function liveReviewPage() {
+  if(!signedInUsername)return heading('Spaced Review')+protectedPage();
+  const d=reviewDashboard||{due:0,active:0,completed:0,levels:[0,0,0,0,0,0],nextReview:null};
+  const next=d.nextReview?(schedule==='days'?`Next scheduled: ${esc(d.nextReview)}`:`Next scheduled session: ${d.nextReview.session}`):'No future reviews scheduled.';
+  return heading('Spaced Review')+`<div class="card study"><div class="row spread"><div><h2>${d.due} ${schedule==='days'?'words due today':'words due this session'}</h2><p>Overdue words stay eligible. ${next}</p></div><div><label for="review-count">Words this time</label><input id="review-count" type="number" min="1" max="${Math.max(1,d.due)}" value="${Math.max(1,d.due)}" style="width:85px"></div></div>${btn(d.due?'Start review':'Practice early', 'start-review', 'primary')}${d.due===0&&schedule==='sessions'&&d.active?btn('Advance empty pass','advance-empty-review','small'):''}</div><div class="toolbar">${btn('Add words or folders', 'add-backlog')}${btn('Manage backlog', 'manage-backlog')}${btn('Completed Backlog: '+d.completed, 'completed')}${btn('Review settings','account')}</div><div class="sectiontitle"><h2>Review levels</h2><span>${schedule==='days'?'Calendar days':'Review sessions'}</span></div><div class="levels">${intervals.map((n,i)=>`<div class="card level"><small>LEVEL ${i+1}</small><strong>${d.levels?.[i]||0}</strong><small>${n} ${schedule}</small></div>`).join('')}</div><div class="notice">Wrong resets to Level 1. Right repeats the current level. Easy advances one level. Easy on an eligible Level 6 card graduates it.</div><label for="review-layout">Flashcard layout</label>${layoutSelect('review-layout')}<div class="stats"><div><strong>${d.active}</strong><small>active words</small></div><div><strong>${d.completed}</strong><small>completed backlog</small></div><div><strong>${d.completedSessions||0}</strong><small>completed passes</small></div></div>`
 }
 function layoutSelect(id) {
-  return `<select id="${id}" class="full">${layouts.map((l, i) => `<option value="${i}">${l[0]} → ${l[2].map(x => ({ch:'Chinese', py:'Pinyin', en:'English'}[x])).join(' + ')}</option>`).join('')}</select>`
+  const selected=id.includes('review')?preferences.defaultReviewLayout:preferences.defaultQuizLayout;
+  return `<select id="${id}" class="full">${layouts.map((l, i) => `<option value="${i}" ${i===selected?'selected':''}>${l[0]} → ${l[2].map(x => ({ch:'Chinese', py:'Pinyin', en:'English'}[x])).join(' + ')}</option>`).join('')}</select>`
 }
 function quizSetup() {
   return heading('Quiz') + `<div class="card wide">${paused && signedInUsername ? `<div class="notice row spread">You have an unfinished quiz. ${btn('Resume', 'resume', 'small primary')}${btn('Discard', 'discard-quiz', 'small danger')}</div>`:''}<div class="form-grid"><div><label for="quiz-source">Choose your vocabulary</label><select id="quiz-source" class="full"><option value="random">Random HSK words</option><option value="folders" ${signedInUsername ? '':'disabled'}>Selected saved folders</option></select><div id="source-options"><label>HSK levels</label><div class="chips">${[1, 2, 3, 4, 5, 6].map(n => `<label class="check"><input type="checkbox" name="hsk" value="${n}" ${n < 4 ? 'checked':''}>${n}</label>`).join('')}</div></div><p id="quiz-available" class="muted" role="status">Counting available words…</p><label for="quiz-length">Number of words</label><select id="quiz-length" class="full">${[10, 20, 30, 50, 'All', 'Custom'].map(n => `<option>${n}</option>`).join('')}</select><input id="custom-length" class="full space" type="number" min="1" step="1" placeholder="Custom word count" hidden></div><div><label for="quiz-layout">Flashcard layout</label>${layoutSelect('quiz-layout')}<label for="quiz-script">Character display</label><select id="quiz-script" class="full"><option value="default">Use my preference</option><option value="simplified">Simplified 简体</option><option value="traditional">Traditional 繁體</option></select><div class="notice">Reveal answers optionally, then grade Wrong, Right, or Easy. Quiz grades never change spaced review levels.</div></div></div><div class="toolbar">${btn('Start quiz ' + icon('arrow'), 'start-quiz', 'primary')}<span class="muted">${signedInUsername ? 'Unfinished quizzes can be resumed.':'Guest quizzes are temporary. Refreshing discards progress.'}</span></div><small class="muted">If fewer words are available, the quiz uses all matching words.</small></div>`
@@ -252,13 +273,13 @@ function quizView() {
   if(quiz.done)return resultsView();
   let w = words[quiz.ids[quiz.index]],
     layout = layouts[quiz.layout],
-    character = quiz.script === 'traditional' ? w.tr:quiz.script === 'simplified' ? w.ch:ch(w);
+    character = displayChinese(w,quiz.script==='default'?preferences.characterScript:quiz.script);
   const field = f => `<div class="${{ch:'han', py:'pinyin', en:'meaning'}[f]}">${esc(f === 'ch' ? character:w[f])}</div>`;
   return heading(quiz.practice ? 'Practice':quiz.review ? 'Spaced Review':'Quiz', 'You can grade without revealing the answer.') + `<div class="flash"><div class="row spread"><span>Card ${quiz.index + 1} of ${quiz.ids.length}</span>${btn(signedInUsername && !quiz.review ? 'Pause quiz':'Exit session', 'exit-quiz', 'small ghost')}</div><div class="progress"><div style="width:${quiz.index/quiz.ids.length*100}%"></div></div><div class="card flashcard">${layout[1].map(field).join('')}<div style="width:65%;border-top:1px solid var(--line);margin:12px"></div>${layout[2].map(f => quiz.revealed.includes(f) ? field(f):btn('Reveal ' + ({ch:'Chinese', py:'pinyin', en:'meaning'}[f]), 'reveal:' + f, 'full')).join('')}</div><div class="grades">${btn('↺ Wrong', 'grade:Wrong', 'danger')}${btn('✓ Right', 'grade:Right')}${btn('✧ Easy', 'grade:Easy', 'primary')}</div><p class="muted">${quiz.review && !quiz.practice ? 'Wrong: reset · Right: repeat · Easy: advance':'Scheduled progress stays unchanged.'}</p></div>`
 }
 function resultsView() {
   const counts = g => quiz.results.filter(r => r.grade === g).length;
-  return heading(quiz.review ? 'Review Results':'Quiz Results') + `<div class="card"><div class="row spread"><div><span class="eyebrow">ACCURACY · ${quiz.results.length} QUESTIONS</span><div class="study-count">${Math.round((counts('Right') + counts('Easy'))/quiz.results.length*100)}%</div></div><div class="stats">${['Wrong', 'Right', 'Easy'].map(g => `<div><strong>${counts(g)}</strong><small>${g}</small></div>`).join('')}</div></div><div class="toolbar">${btn('Quiz again', 'again', 'primary')}${btn('Quiz missed', 'missed')}${btn('Save all', 'save-results:all')}${btn('Save missed', 'save-results:missed')}${btn('Done', 'done')}</div><div class="notice">${quiz.review ? 'Review grades update this account when progress is saved.':'Quiz results do not change your spaced review schedule.'} Completed quiz reports are not retained after you leave.</div>${quiz.results.map(r => `<div class="row">${row(words[r.id])}<span class="resultgrade">${r.grade}</span></div>`).join('')}</div>`
+  return heading(quiz.practice?'Practice Results':quiz.review ? 'Review Results':'Quiz Results') + `<div class="card"><div class="row spread"><div><span class="eyebrow">ACCURACY · ${quiz.results.length} QUESTIONS</span><div class="study-count">${Math.round((counts('Right') + counts('Easy'))/quiz.results.length*100)}%</div></div><div class="stats">${['Wrong', 'Right', 'Easy'].map(g => `<div><strong>${counts(g)}</strong><small>${g}</small></div>`).join('')}</div></div><div class="toolbar">${btn('Quiz again', 'again', 'primary')}${btn('Quiz missed', 'missed')}${btn('Save all', 'save-results:all')}<button data-action="save-results:missed" ${counts('Wrong')?'':'disabled'}>Save missed</button>${btn('Done', 'done')}</div><div class="notice">${quiz.practice?'Practice grades did not change review scheduling.':quiz.review?'Each review grade was saved immediately.':'Quiz results do not change your spaced review schedule.'} Completed quiz reports are not retained after you leave.</div>${quiz.results.map(r => `<div class="row">${row(words[r.id])}<span class="resultgrade">${r.grade}</span></div>`).join('')}</div>`
 }
 function scanPage() {
   return heading('Scan') + `<div class="wide"><div class="scanbox">${imageURL ? `<img class="scanpreview" src="${imageURL}" alt="Selected image preview">`:icon('scan')}<p class="muted">Upload an image or take a photo.</p><div class="toolbar" style="justify-content:center">${btn('Choose image', 'upload', 'primary')}${btn('Take photo', 'camera')}</div><input type="file" id="upload" accept="image/*" hidden><input type="file" id="camera" accept="image/*" capture="environment" hidden></div><div class="notice">Image preview is available. OCR will be connected in a backend slice. For now, try the sample passage or type your own Chinese below.</div><div class="sectiontitle"><h2>Recognized text</h2>${btn('Use sample passage', 'sample-scan', 'small')}</div><textarea id="scan-text" class="full" placeholder="Paste or correct Chinese text here…">${esc(scanText)}</textarea><div class="toolbar">${btn('Look up words', 'segment', 'primary')}${btn('Clear', 'clear-scan', 'ghost')}</div><div id="scan-result">${scanText ? `<div class="card">${tokens(scanText, 'Scan')}</div>`:''}</div></div>`
@@ -271,7 +292,9 @@ function historyList() {
   return `<div class="card wordlist">${entries.map(x => `<div class="row">${row(words[x.id], x.origin)}${btn('×', 'delete-history:' + x.id, 'ghost small')}</div>`).join('') || '<div class="empty">No history yet. Only opened words appear here.</div>'}</div>`
 }
 function settingsPage() {
-  return heading('Settings & Account') + `<div class="wide card"><h2>Language & display</h2><label for="script">Chinese characters</label><select id="script" class="full"><option value="simplified" ${traditional ? '':'selected'}>Simplified 简体中文</option><option value="traditional" ${traditional ? 'selected':''}>Traditional 繁體中文</option></select><p class="muted">Character display does not change saved words or progress.</p><h2 class="space">Spaced review</h2><label for="schedule">Schedule by</label><select id="schedule" class="full"><option value="days" ${schedule === 'days' ? 'selected':''}>Calendar days</option><option value="sessions" ${schedule === 'sessions' ? 'selected':''}>Complete review sessions</option></select><label>Intervals, from Level 1 to Level 6</label><div class="intervals">${intervals.map((v, i) => `<input type="number" min="1" max="365" value="${v}" name="interval" aria-label="Level ${i + 1} interval">`).join('')}</div><p class="muted">Changing intervals preserves levels and recalculates future reviews. Session-mode completion requires a full pass through the current backlog.</p>${btn('Save preferences', 'save-settings', 'primary')}
+  return heading('Settings & Account') + `<div class="wide card"><h2>Language & display</h2><label for="script">Chinese characters</label><select id="script" class="full"><option value="simplified" ${preferences.characterScript==='simplified' ? 'selected':''}>Simplified 简体中文</option><option value="traditional" ${preferences.characterScript==='traditional' ? 'selected':''}>Traditional 繁體中文</option></select><p class="muted">Character display does not change saved words or progress. ${signedInUsername?'Changes save automatically.':'Guest preferences last for this visit.'}</p>
+<h2 class="space">Quiz & flashcards</h2><label for="default-quiz-layout">Default quiz layout</label>${layoutSelect('default-quiz-layout')}<label for="default-review-layout">Default review layout</label>${layoutSelect('default-review-layout')}
+<h2 class="space">Spaced review</h2><label for="schedule">Schedule by</label><select id="schedule" class="full"><option value="days" ${schedule === 'days' ? 'selected':''}>Calendar days</option><option value="sessions" ${schedule === 'sessions' ? 'selected':''}>Complete review sessions</option></select><label>Intervals, from Level 1 to Level 6</label><div class="intervals">${intervals.map((v, i) => `<input type="number" min="1" max="365" value="${v}" name="interval" aria-label="Level ${i + 1} interval">`).join('')}</div><p class="muted">Changing intervals preserves levels and recalculates future reviews. Session-mode completion requires a full pass through the current backlog.</p>${btn('Save review schedule', 'save-settings', 'primary')}
   
 <h2 class="space">Account</h2>
 
@@ -297,15 +320,6 @@ ${signedInUsername ? `
 </div>`;
 }
 
-function addReview(ids) {
-  ids.forEach(id => {
-    state.saved.add(id);
-    if(!state.review[id]) {
-      state.review[id] = {level:0, due:0};
-      state.completed = state.completed.filter(x => x !== id)
-    }
-  })
-}
 function startQuiz(ids, review = false, practice = false, layout = 0, script = 'default') {
   if(!ids.length)return toast('Choose at least one matching word.');
   quiz = {ids:[...new Set(ids)], index:0, results:[], revealed:[], review, practice, layout, script, cohort:review ? Object.keys(state.review).map(Number):[]};
@@ -344,7 +358,7 @@ async function writeQuizDraft(current) {
 async function beginRealQuiz(indices,source,layout,script) {
   if(!indices.length) return toast('No matching words are available.');
   const next={ids:indices,index:0,results:[],revealed:[],review:false,practice:false,
-    layout,script:script==='default' ? (traditional?'traditional':'simplified') : script,source};
+    layout,script,source};
   if(signedInUsername) {
     if(!quizDraftKnown) throw new Error('Could not verify the unfinished quiz. Refresh and try again.');
     await writeQuizDraft(next);
@@ -399,22 +413,54 @@ async function runQuizStart(options) {
   } finally { quizBusy=false; }
 }
 
-function serializedState() {
-  return {
-    saved:[...state.saved],
-    review:state.review,
-    completed:state.completed,
-    history:state.history,
-    preferences:{traditional,schedule,intervals}
-  };
+function applyPreferences(next) {
+  preferences={...next};
 }
-let stateSaveTimer;
+function setPreference(key,value) {
+  const epoch=preferenceEpoch;
+  const revision=preferenceRevision[key]=(preferenceRevision[key]||0)+1;
+  applyPreferences({...preferences,[key]:value});
+  const label=$('.topright .muted');
+  if(label)label.textContent=preferences.characterScript==='traditional'?'繁體中文':'简体中文';
+  if(!signedInUsername)return;
+  preferenceQueue=preferenceQueue.then(async()=>{
+    if(epoch!==preferenceEpoch)return;
+    try {
+      await updatePreferences({[key]:value});
+      if(epoch===preferenceEpoch)savedPreferences[key]=value;
+      if(epoch===preferenceEpoch && preferenceRevision[key]===revision)toast('Preference saved.');
+    } catch(error) {
+      if(epoch!==preferenceEpoch)return;
+      if(preferenceRevision[key]===revision) {
+        applyPreferences({...preferences,[key]:savedPreferences[key]});
+        render();
+      }
+      toast(error.message||'Could not save preference.');
+    }
+  });
+}
+function persistHistory() {
+  if(!signedInUsername || !legacyHistoryAvailable)return;
+  const epoch=preferenceEpoch;
+  clearTimeout(historySaveTimer);
+  historySaveTimer=setTimeout(()=>{
+    if(epoch!==preferenceEpoch)return;
+    saveAccountState({history:state.history}).catch(error=>toast(error.message||'Could not save search history.'));
+  },250);
+}
 async function loadSavedWords() {
   if(!signedInUsername){savedEntries=[];state.saved=new Set();return;}
+  const epoch=preferenceEpoch;
   savedLoading=true;savedError='';
   try {
-    const page=await getSavedWords();
-    savedEntries=page.entries || [];
+    const entries=[];
+    let result;
+    do {
+      result=await getSavedWords(100,entries.length);
+      if(epoch!==preferenceEpoch)return;
+      entries.push(...result.entries);
+    } while(result.entries.length===100 && entries.length<result.total);
+    savedEntries=entries;
     state.saved=new Set(savedEntries.map(entry=>String(entry.id)));
     for(const entry of savedEntries){
       let index=dictionaryIdToIndex.get(String(entry.id));
@@ -425,59 +471,86 @@ async function loadSavedWords() {
           py:entry.pinyin,en:(entry.definitions||[]).join('; '),hsk:entry.hsk_level,ex:'',translation:''});
       }
     }
-  } catch(error){savedError=error.message || 'Could not load saved words.';}
-  finally {savedLoading=false;render();}
+  } catch(error){if(epoch===preferenceEpoch)savedError=error.message || 'Could not load saved words.';}
+  finally {if(epoch===preferenceEpoch){savedLoading=false;render();}}
 }
 async function loadFolders() {
   if(!signedInUsername){state.folders=[];return;}
+  const epoch=preferenceEpoch;
   try {
     const folders=await listFolders();
+    if(epoch!==preferenceEpoch)return;
     state.folders=folders.map(folder=>({id:folder.folderId,name:folder.name,wordCount:folder.word_count,words:[]}));
     for(const folder of state.folders){
       const contents=await getFolderContents(folder.id);
+      if(epoch!==preferenceEpoch)return;
       folder.words=contents.entries.map(entry=>dictionaryIdToIndex.get(String(entry.id))).filter(index=>index!==undefined);
     }
-  } catch(error){toast(error.message||'Could not load folders.');}
-}
-function persistAccountState() {
-  if(!signedInUsername) return;
-  clearTimeout(stateSaveTimer);
-  stateSaveTimer=setTimeout(()=>{
-    saveAccountState(serializedState()).catch(error=>toast(error.message || 'Could not save account state.'));
-  },250);
+  } catch(error){if(epoch===preferenceEpoch)toast(error.message||'Could not load folders.');}
 }
 async function applyAccountSession(session) {
+  const guestSave=pendingGuestResultSave;
+  const epoch=++preferenceEpoch;
   signedInUsername=session.username;
+  preferenceError='';
   accountRecoveryEmail=session.recoveryEmail || '';
   accountRecoveryEmailVerified=!!session.recoveryEmailVerified;
   paused=null;
-  quiz=null;
+  quiz=guestSave?.quiz || null;
   pendingSave=null;
   state=freshState();
+  reviewDashboard=null;
   savedEntries=[];
   try {
-    const remote=await getAccountState();
-    state.review=remote.review || {};
-    state.completed=remote.completed || [];
-    state.history=remote.history || [];
-    if(remote.preferences){
-      traditional=!!remote.preferences.traditional;
-      schedule=remote.preferences.schedule || 'days';
-      intervals=remote.preferences.intervals || intervals;
-    }
+    const restored=await getPreferences();
+    if(epoch!==preferenceEpoch)return;
+    applyPreferences(restored);
+    savedPreferences={...preferences};
   } catch (error) {
-    toast(error.message || 'Could not restore account state.');
+    if(epoch!==preferenceEpoch)return;
+    applyPreferences(defaultPreferences());
+    savedPreferences={...preferences};
+    preferenceError=error.message || 'Could not restore preferences.';
+    render();
+    return;
+  }
+  try {
+    const legacy=await getAccountState();
+    if(epoch!==preferenceEpoch)return;
+    legacyHistoryAvailable=legacy.historyAvailable===true;
+    state.history=(legacy.history||[]).filter(item=>words[item.id]);
+  } catch(error) {
+    if(epoch!==preferenceEpoch)return;
+    toast(error.message||'Could not restore search history.');
   }
   await loadSavedWords();
+  if(epoch!==preferenceEpoch)return;
   await loadFolders();
+  if(epoch!==preferenceEpoch)return;
+  try{await refreshReviewState();}catch(error){toast(error.message||'Could not load spaced review.');}
+  if(epoch!==preferenceEpoch)return;
   quizDraftKnown=false;
   try {
     const draft=await getQuizDraft();
+    if(epoch!==preferenceEpoch)return;
     paused=draft ? quizFromDraft(draft) : null;
     quizDraftKnown=true;
   } catch(error) { toast(error.message || 'Could not restore the unfinished quiz.'); }
   close();
+  if(guestSave){page='quiz';pendingGuestResultSave=null;await showResultSaveModal(guestSave.kind);}
   render();
+}
+async function refreshReviewState(){
+  if(!signedInUsername)return;
+  const epoch=preferenceEpoch, dashboard=await getReviewDashboard();
+  if(epoch!==preferenceEpoch)return;
+  reviewDashboard=dashboard;schedule=reviewDashboard.mode;intervals=reviewDashboard.intervals;sessionNumber=reviewDashboard.completedSessions;
+  state.review={};state.completed=[];
+  for(const entry of [...(reviewDashboard.activeCards||[]),...(reviewDashboard.completedCards||[])]){
+    const id=String(entry.id);let index=dictionaryIdToIndex.get(id);
+    if(index===undefined){index=words.length;dictionaryIdToIndex.set(id,index);words.push({id:index,dbId:id,ch:entry.simplified,tr:entry.traditional,py:entry.pinyin,en:(entry.definitions||[]).join('; '),hsk:entry.hsk_level,ex:'',translation:''});}
+    if(entry.completed_at)state.completed.push(index);else state.review[index]={level:Number(entry.level)-1,due:entry.due_date||entry.due_session||0,version:entry.version,dbId:id};
+  }
 }
 function auth(type) {
   modal(
@@ -491,6 +564,18 @@ function auth(type) {
     </div>`
   );
 
+  const checkPasswords=()=>{
+    if(type!=='signup')return true;
+    const confirmation=$('#confirm-password'), error=$('#confirm-password-error');
+    const mismatch=confirmation.value!==$('#account-password').value;
+    error.hidden=!mismatch;
+    confirmation.setAttribute('aria-invalid',String(mismatch));
+    return !mismatch;
+  };
+  if(type==='signup'){
+    $('#confirm-password').oninput=checkPasswords;
+    $('#account-password').oninput=()=>{if($('#confirm-password').value)checkPasswords();};
+  }
   $('#auth-form').onsubmit = async e => {
     e.preventDefault();
 
@@ -502,6 +587,7 @@ function auth(type) {
     const password = $('#account-password').value;
     const recoveryEmail = $('#recovery-email')?.value || '';
 
+    if(submit.disabled || !checkPasswords())return;
     submit.disabled = true;
     errorBox.hidden = true;
 
@@ -528,6 +614,9 @@ function auth(type) {
 }
 
 function bindInputs() {
+  if($('#script'))$('#script').onchange=e=>setPreference('characterScript',e.target.value);
+  if($('#default-quiz-layout'))$('#default-quiz-layout').onchange=e=>setPreference('defaultQuizLayout',Number(e.target.value));
+  if($('#default-review-layout'))$('#default-review-layout').onchange=e=>setPreference('defaultReviewLayout',Number(e.target.value));
   if($('#search'))$('#search').oninput = e => {
     query = e.target.value;
     scheduleDictionarySearch();
@@ -573,17 +662,75 @@ function askName(title, action, value = '') {
 function confirmBox(title, text, action) {
   modal(`<h2>${title}</h2><p class="muted">${text}</p><div class="toolbar">${btn('Confirm', action, 'primary')}${btn('Cancel', 'close')}</div>`)
 }
+async function showResultSaveModal(kind) {
+  const epoch=preferenceEpoch;
+  const ids=[...new Set(quiz.results.filter(r=>kind==='all'||r.grade==='Wrong').map(r=>words[r.id]?.dbId).filter(Boolean))];
+  if(!ids.length)return toast('No missed words to save.');
+  storeResultIds=ids;
+  modal('<h2>Save Quiz Words</h2><p class="muted">Loading folders…</p>');
+  const loadingDialog=$('#modal .modal');
+  let folders;
+  try { folders=await listFolders(); }
+  catch(error) {
+    if(epoch!==preferenceEpoch || !loadingDialog.isConnected)return;
+    modal(`<h2>Save Quiz Words</h2><p class="danger" role="alert">${esc(error.message||'Could not load folders.')}</p>${btn('Close','close')}`);
+    return;
+  }
+  if(epoch!==preferenceEpoch || !loadingDialog.isConnected)return;
+  folders.sort((a,b)=>a.name.localeCompare(b.name));
+  modal(`<h2>Save Quiz Words</h2><p class="muted">Save ${ids.length} ${ids.length===1?'word':'words'} to a folder.</p>
+    <label for="result-folder">Folder</label><select id="result-folder" class="full">
+    ${folders.length?'<option value="">Select a folder</option>':''}
+    ${folders.map(f=>`<option value="${esc(f.folderId)}">${esc(f.name)}</option>`).join('')}
+    <option value="new" ${folders.length?'':'selected'}>+ Create New Folder</option></select>
+    <div id="result-new-folder" ${folders.length?'hidden':''}><label for="result-folder-name">New folder name</label>
+    <input id="result-folder-name" class="full" maxlength="80"></div>
+    <p id="result-save-error" class="danger" role="alert" hidden></p>
+    <div class="toolbar">${btn('Cancel','close')}<button class="primary" data-action="commit-results" disabled>Save Words</button></div>`);
+  const validate=()=>{
+    const select=$('#result-folder'), name=$('#result-folder-name').value.trim(), creating=select.value==='new';
+    $('#result-new-folder').hidden=!creating;
+    const duplicate=creating && folders.some(f=>f.name.toLowerCase()===name.toLowerCase());
+    const error=$('#result-save-error');
+    error.hidden=!duplicate;
+    error.textContent=duplicate?'A folder with that name already exists.':'';
+    $('[data-action="commit-results"]').disabled=resultSaveBusy || !select.value || (creating && (!name || name.length>80 || duplicate));
+  };
+  $('#result-folder').onchange=validate;
+  $('#result-folder-name').oninput=validate;
+  validate();
+}
+function clearAccountData() {
+  preferenceEpoch++;
+  preferenceError='';
+  clearTimeout(historySaveTimer);
+  legacyHistoryAvailable=false;
+  applyPreferences(defaultPreferences());
+  savedPreferences=defaultPreferences();
+  preferenceRevision={};
+  signedInUsername=null;
+  accountRecoveryEmail='';
+  accountRecoveryEmailVerified=false;
+  state=freshState();
+  savedEntries=[];savedLoading=false;savedError='';
+  folder='all';folderContents=[];selectedFolders.clear();selecting=false;
+  reviewDashboard=null;pendingReviewSettings=null;
+  schedule='days';intervals=[1,2,3,5,7,10];sessionNumber=0;activeLayout=0;
+  paused=null;quiz=null;pendingQuizStart=null;quizDraftKnown=false;pendingSave=null;
+  pendingGuestResultSave=null;storeResultIds=[];detailStack=[];
+}
+window.addEventListener('kan:session-expired',()=>{
+  if(!signedInUsername)return;
+  clearAccountData();
+  close();
+  render();
+});
 async function action(a) {
   const [key, v] = a.split(':');
   switch(key) {
     case 'signout':
       try { await logoutAccount(); } catch (error) { return toast(error.message || 'Sign-out failed. Please try again.'); }
-      signedInUsername = null;
-      paused = null;
-      quiz = null;
-      pendingSave = null;
-      state = freshState();
-      savedEntries=[];savedLoading=false;savedError='';
+      clearAccountData();
       close();
       render();
       toast('Signed out.');
@@ -592,11 +739,16 @@ async function action(a) {
       $('.sidebar').classList.toggle('open');
       break;
     case'close':
+      if(resultSaveBusy)return;
+      pendingGuestResultSave=null;
       close();
       break;
     case'account':
       page = 'settings';
       render();
+      break;
+    case'retry-preferences':
+      await applyAccountSession({username:signedInUsername,recoveryEmail:accountRecoveryEmail,recoveryEmailVerified:accountRecoveryEmailVerified});
       break;
     case'auth-login':
       auth('login');
@@ -623,7 +775,7 @@ async function action(a) {
         const dbId=words[id]?.dbId;
         if(!dbId)return toast('This word is not linked to a dictionary entry.');
         try{
-          await addSavedWord(dbId);
+          if($('#addreview')?.checked)await enrollReviewWords([dbId]);else await addSavedWord(dbId);
           state.saved.add(String(dbId));
           let chosen=[...document.querySelectorAll('[name=savefolder]:checked')].map(x=>x.value);
           const name=$('#newfolder')?.value.trim();
@@ -635,10 +787,9 @@ async function action(a) {
           await loadSavedWords();
           await loadFolders();
         }catch(error){return toast(error.message||'Could not save word.');}
-        if($('#addreview').checked)addReview([id]);else delete state.review[id];
+        if($('#addreview').checked)await refreshReviewState();
         close();
         render();
-        persistAccountState();
         toast('Saved word updated.');
         break
       }
@@ -720,26 +871,24 @@ async function action(a) {
       {
         let fs = key === 'folder-quiz' ? [folder]:[...selectedFolders];
         if(key === 'bulk-review') {
-          let ids = [...new Set(state.folders.filter(f => fs.includes(f.id)).flatMap(f => f.words))];
-          if(!ids.length)return toast('Choose a folder containing words.');
-          addReview(ids);
+          if(!fs.length)return toast('Choose a folder first.');
+          await enrollReviewFolders(fs);await refreshReviewState();
           render();
           toast('Words added. Existing review levels were preserved.')
         }else{
           if(!fs.length)return toast('Choose at least one folder.');
           page = 'quiz';
-          await prepareQuiz({source:{type:'folders',folderIds:fs},length:null,layout:0,script:'default'});
+          await prepareQuiz({source:{type:'folders',folderIds:fs},length:null,layout:preferences.defaultQuizLayout,script:'default'});
         }
         break
       }
     case'add-backlog':
-      modal(`<h2>Add to review</h2><label>Saved words</label>${[...state.saved].map(id => `<label class="check"><input name="backlog-word" value="${id}" type="checkbox" ${state.review[id] ? 'disabled':''}>${esc(ch(words[id]))} · ${esc(words[id].en)} ${state.review[id] ? '(already active)':''}</label>`).join('')}<label>Or whole folders</label>${state.folders.map(f => `<label class="check"><input name="backlog-folder" value="${f.id}" type="checkbox">${esc(f.name)}</label>`).join('')}${btn('Add selected', 'commit-backlog', 'primary full space')}`);
+      modal(`<h2>Add to review</h2><label>Saved words</label>${savedEntries.map(entry=>{const ix=dictionaryIdToIndex.get(String(entry.id));return `<label class="check"><input name="backlog-word" value="${ix}" type="checkbox" ${state.review[ix]?'disabled':''}>${esc(displayChinese(entry))} - ${esc((entry.definitions||[]).join('; '))} ${state.review[ix]?'(already active)':''}</label>`}).join('')}<label>Or whole folders</label>${state.folders.map(f => `<label class="check"><input name="backlog-folder" value="${f.id}" type="checkbox">${esc(f.name)}</label>`).join('')}${btn('Add selected', 'commit-backlog', 'primary full space')}`);
       break;
     case'commit-backlog':
       {
-        let ids = [...document.querySelectorAll('[name=backlog-word]:checked')].map(x => + x.value), fs = [...document.querySelectorAll('[name=backlog-folder]:checked')].map(x => + x.value);
-        ids.push(...state.folders.filter(f => fs.includes(f.id)).flatMap(f => f.words));
-        addReview(ids);
+        let ids = [...document.querySelectorAll('[name=backlog-word]:checked')].map(x => words[+x.value]?.dbId).filter(Boolean), fs = [...document.querySelectorAll('[name=backlog-folder]:checked')].map(x => x.value);
+        if(ids.length)await enrollReviewWords(ids);if(fs.length)await enrollReviewFolders(fs);await refreshReviewState();
         close();
         render();
         toast('Review backlog updated.');
@@ -749,7 +898,7 @@ async function action(a) {
       modal(`<h2>Active backlog</h2>${intervals.map((_, i) => `<h3>Level ${i + 1}</h3>${Object.keys(state.review).filter(id => state.review[id].level === i).map(id => `<div class="row spread"><span>${esc(ch(words[id]))}</span>${btn('Remove', 'remove-backlog:' + id, 'small danger')}</div>`).join('') || '<p class="muted">No words at this level.</p>'}`).join('')}`);
       break;
     case'remove-backlog':
-      delete state.review[v];
+      await removeReviewWord(state.review[v]?.dbId||words[+v]?.dbId);await refreshReviewState();
       render();
       action('manage-backlog');
       break;
@@ -757,13 +906,13 @@ async function action(a) {
       modal(`<h2>Completed backlog</h2>${state.completed.map(id => `<div class="row">${row(words[id])}${btn('Re-add', 'readd:' + id, 'small')}</div>`).join('') || '<p class="muted">No completed words yet.</p>'}`);
       break;
     case'readd':
-      addReview([ + v]);
+      await enrollReviewWords([words[+v].dbId],true);await refreshReviewState();
       close();
       render();
       break;
     case'start-review':
       if(!signedInUsername)return guestGate();
-      activeLayout = + ($('#review-layout')?.value || 0);
+      activeLayout = + ($('#review-layout')?.value ?? preferences.defaultReviewLayout);
       if(!dueIds().length) {
         if(!Object.keys(state.review).length)return toast('Add some words to your backlog first.');
         confirmBox('No words due', 'Use Quiz for practice, or continue without changing review levels.', 'early-review');
@@ -772,12 +921,18 @@ async function action(a) {
       {
         let count = + ($('#review-count')?.value || dueIds().length);
         if(!Number.isInteger(count) || count < 1)return toast('Choose at least one word.');
+        const dueEntries=await getDueReviewCards(Math.min(count,500));
+        if(!dueEntries.length){confirmBox('No words due','Use Quiz for extra practice. Practice cards never change review scheduling.','early-review');break;}
+        const ids=cacheQuizEntries(dueEntries).slice(0,count);
         page = 'review';
-        startQuiz(dueIds().slice(0, count), true, false, activeLayout)
+        startQuiz(ids, true, false, activeLayout)
       }
       break;
     case'early-review':
-      startQuiz(Object.keys(state.review).map(Number), true, true, activeLayout);
+      {const ids=cacheQuizEntries((reviewDashboard?.activeCards||[]).slice(0,100));startQuiz(ids,true,true,activeLayout);}
+      break;
+    case'advance-empty-review':
+      try{await advanceEmptyReviewSession();await refreshReviewState();render();}catch(error){toast(error.message||'Could not advance empty pass.');}
       break;
     case'start-quiz':
       {
@@ -829,25 +984,14 @@ async function action(a) {
           break;
         }
         let id = quiz.ids[quiz.index];
+        if(quiz.review&&!quiz.practice){const review=state.review[id];try{await gradeReviewWord(words[id].dbId,v.toLowerCase(),review.version);await refreshReviewState();}catch(error){toast(`${error.message||'Could not save grade.'} Retry the grade to continue.`);break;}}
         quiz.results.push({id, grade:v});
-        if(quiz.review && !quiz.practice) {
-          let r = state.review[id];
-          if(v === 'Wrong')r.level = 0;else if(v === 'Easy') {
-            if(r.level === 5) {
-              state.completed.push(id);
-              delete state.review[id]
-            }else r.level++
-          }
-          if(state.review[id])r.due = schedule === 'days' ? Date.now() + intervals[r.level]*86400000:sessionNumber + intervals[r.level] + 1
-        }
         quiz.index++;
         quiz.revealed = [];
         if(quiz.index === quiz.ids.length) {
           quiz.done = true;
-          if(quiz.review && !quiz.practice && quiz.cohort.every(id => quiz.results.some(r => r.id === id)))sessionNumber++
         }
         render();
-        persistAccountState();
         } finally {quizBusy=false;}
         break
       }
@@ -879,28 +1023,34 @@ async function action(a) {
         break
       }
     case'done':
+      pendingGuestResultSave=null;
       quiz = null;
       render();
       break;
     case'save-results':
-      if(!signedInUsername)return guestGate();
-      {
-        let ids = quiz.results.filter(x => v === 'all' || x.grade === 'Wrong').map(x => x.id);
-        if(!ids.length)return toast('No missed words to save.');
-        storeResultIds = ids;
-        askName('Save quiz words', 'commit-results', v === 'all' ? 'Quiz collection':'Words to revisit');
-        break
-      }
+      if(!signedInUsername){pendingGuestResultSave={quiz,kind:v};return guestGate();}
+      await showResultSaveModal(v);
+      break;
     case'commit-results':
       {
-        let name = $('#folder-name').value.trim();
-        if(!name)return toast('Enter a folder name.');
+        if(resultSaveBusy)return;
+        const selection=$('#result-folder').value;
+        const name=$('#result-folder-name').value.trim();
+        if(!selection || (selection==='new' && (!name || name.length>80)))return;
+        const submit=$('[data-action="commit-results"]');
+        resultSaveBusy=true;submit.disabled=true;submit.textContent='Saving…';
         try{
-          const entryIds=[...new Set(storeResultIds.map(id=>words[id]?.dbId).filter(Boolean))];
-          if(!entryIds.length)return toast('These quiz words are not linked to dictionary entries.');
-          await saveQuizFolder(name,entryIds);
-          await loadSavedWords();await loadFolders();close();toast('Quiz words saved to a new folder.');
-        }catch(error){toast(error.message||'Could not save quiz words.');}
+          const result=await saveQuizFolder(selection==='new'?{name}:{folderId:selection},storeResultIds);
+          await loadSavedWords();await loadFolders();close();render();
+          toast(`${result.added} ${result.added===1?'word':'words'} added to ${result.name}.${result.alreadyPresent?` ${result.alreadyPresent} already in this folder.`:''}`);
+        }catch(error){
+          const message=$('#result-save-error');
+          if(message){message.textContent=error.message||'Could not save quiz words.';message.hidden=false;}
+          else toast(error.message||'Could not save quiz words.');
+        }finally{
+          resultSaveBusy=false;
+          if(submit.isConnected){submit.disabled=false;submit.textContent='Save Words';}
+        }
         break
       }
     case'upload':
@@ -923,6 +1073,7 @@ async function action(a) {
       break;
     case'delete-history':
       state.history = state.history.filter(x => x.id !== + v);
+      persistHistory();
       render();
       break;
     case'clear-history':
@@ -930,35 +1081,40 @@ async function action(a) {
       break;
     case'confirm-history':
       state.history = [];
+      persistHistory();
       close();
       render();
       break;
     case'save-settings':
       {
+        if(!signedInUsername)return guestGate();
         let values = [...document.querySelectorAll('[name=interval]')].map(x => + x.value);
         if(values.some(x => !Number.isInteger(x) || x < 1 || x > 365))return toast('Use whole-number intervals between 1 and 365.');
-        traditional = $('#script').value === 'traditional';
-        remoteSearchHTML = null;
-        let newSchedule = $('#schedule').value, changed = newSchedule !== schedule || values.some((x, i) => x !== intervals[i]);
-        schedule = newSchedule;
-        intervals = values;
-        if(changed)Object.values(state.review).forEach(r => r.due = schedule === 'days' ? Date.now() + values[r.level]*86400000:sessionNumber + values[r.level]);
-        render();
-        toast('Preferences updated for this session.');
+        pendingReviewSettings={values,mode:$('#schedule').value};
+        confirmBox('Apply review schedule changes?','Future active card due dates will be recalculated from their last review anchors. Existing levels and completed cards stay unchanged.','confirm-review-settings');
         break
       }
+    case'confirm-review-settings':
+      if(!pendingReviewSettings)return;
+      try{await saveReviewSettings(pendingReviewSettings.mode,pendingReviewSettings.values);pendingReviewSettings=null;await refreshReviewState();close();render();toast('Review settings updated.');}catch(error){toast(error.message||'Could not update review settings.');}
+      break;
     case'credentials':
       modal(`<h2>Manage account</h2>
         <label for="settings-username">Username</label><input id="settings-username" class="full" minlength="3" maxlength="30" pattern="[A-Za-z0-9_]{3,30}" value="${esc(signedInUsername || '')}">
         <label for="settings-email">Recovery email</label><input id="settings-email" class="full" type="email" value="${esc(accountRecoveryEmail)}" placeholder="Leave blank to remove">
         ${btn('Save profile', 'credential-profile', 'primary full space')}
         <hr>
-        <label for="current-password">Current password</label><input id="current-password" class="full" type="password" autocomplete="current-password">
-        <label for="new-password">New password</label><input id="new-password" class="full" type="password" minlength="8" maxlength="128" autocomplete="new-password">
+        <label for="current-password">Current password</label>${passwordInput('current-password','current-password','maxlength="128"')}
+        <label for="new-password">New password</label>${passwordInput('new-password','new-password','minlength="8" maxlength="128"')}
+        <label for="confirm-new-password">Confirm new password</label>${passwordInput('confirm-new-password','new-password','maxlength="128" aria-describedby="new-password-error"')}
+        <p id="new-password-error" class="danger" role="alert" hidden></p>
         ${btn('Change password', 'credential-password', 'primary full space')}
+        <h3 class="space">Delete account</h3><p class="muted">Permanently remove your account and study data.</p>
         ${btn('Delete account', 'delete-account', 'danger ghost full')}`);
+      $('#confirm-new-password').oninput=()=>{$('#new-password-error').hidden=true;};
       break;
     case'credential-profile':
+      $('[data-action="credential-profile"]').disabled=true;
       try {
         const result=await updateAccountProfile($('#settings-username').value,$('#settings-email').value);
         signedInUsername=result.username;
@@ -968,31 +1124,36 @@ async function action(a) {
         render();
         toast('Account profile updated.');
       } catch(error) { toast(error.message || 'Could not update account.'); }
+      finally {if($('[data-action="credential-profile"]'))$('[data-action="credential-profile"]').disabled=false;}
       break;
     case'credential-password':
+      if($('#new-password').value!==$('#confirm-new-password').value){
+        $('#new-password-error').textContent='Passwords do not match.';
+        $('#new-password-error').hidden=false;
+        break;
+      }
+      $('[data-action="credential-password"]').disabled=true;
       try {
         await updateAccountPassword($('#current-password').value,$('#new-password').value);
         close();
         toast('Password changed. Other sessions were revoked.');
-      } catch(error) { toast(error.message || 'Could not change password.'); }
+      } catch(error) { const message=$('#new-password-error');if(message){message.textContent=error.message||'Could not change password.';message.hidden=false;}else toast(error.message||'Could not change password.'); }
+      finally {if($('[data-action="credential-password"]'))$('[data-action="credential-password"]').disabled=false;}
       break;
     case'delete-account':
-      modal(`<h2>Delete your account?</h2><p class="muted">This permanently removes your profile, saved words, folders, reviews, history, and preferences.</p><label for="delete-confirm">Type DELETE to confirm</label><input id="delete-confirm" class="full" autocomplete="off"><label for="delete-password">Current password</label><input id="delete-password" class="full" type="password" autocomplete="current-password">${btn('Permanently delete account', 'confirm-account', 'danger full space')}`);
+      modal(`<h2>Delete your account?</h2><p class="muted">This permanently removes your profile, saved words, folders, quiz drafts, reviews, history, and preferences.</p><label for="delete-confirm">Type DELETE to confirm</label><input id="delete-confirm" class="full" autocomplete="off"><label for="delete-password">Current password</label><input id="delete-password" class="full" type="password" autocomplete="current-password">${btn('Permanently delete account', 'confirm-account', 'danger full space')}`);
       break;
     case'confirm-account':
       if($('#delete-confirm').value !== 'DELETE')return toast('Type DELETE to confirm.');
+      $('[data-action="confirm-account"]').disabled=true;
       try {
         await deleteAccount($('#delete-password').value);
-        signedInUsername=null;
-        accountRecoveryEmail='';
-        accountRecoveryEmailVerified=false;
-        state=freshState();
-        paused=null;
-        quiz=null;
+        clearAccountData();
         close();
         render();
         toast('Account deleted.');
       } catch(error) { toast(error.message || 'Could not delete account.'); }
+      finally {if($('[data-action="confirm-account"]'))$('[data-action="confirm-account"]').disabled=false;}
       break
   }
 }
@@ -1000,12 +1161,20 @@ let storeResultIds = [];
 document.addEventListener('click', e => {
   let t = e.target.closest('button');
   if(!t)return;
+  if(t.dataset.passwordToggle){
+    const input=document.getElementById(t.dataset.passwordToggle);
+    if(!input)return;
+    const show=input.type==='password';
+    input.type=show?'text':'password';
+    t.setAttribute('aria-label',show?'Hide password':'Show password');
+    t.setAttribute('aria-pressed',String(show));
+    return;
+  }
   if(t.dataset.action?.startsWith('grade:') && e.detail>1)return;
   if(t.dataset.nav) {
-    if(quizBusy)return;
+    if(quizBusy || resultSaveBusy)return;
     let dest = t.dataset.nav;
-    if(quiz && !quiz.done && signedInUsername && !quiz.review)paused = quiz;
-    quiz = null;
+    pendingGuestResultSave=null;
     page = dest;
     close();
     render();
@@ -1014,7 +1183,8 @@ document.addEventListener('click', e => {
   if(t.dataset.word !== undefined)return openWord( + t.dataset.word, t.dataset.origin || 'Chinese', !!$('#modal').children.length);
   if(t.dataset.query !== undefined) {
     query = t.dataset.query;
-    remoteSearchHTML = null;
+    remoteSearchIndices = null;
+    remoteSearchError = '';
     render();
     scheduleDictionarySearch();
     $('#search').focus();
@@ -1024,7 +1194,7 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => {
   if(e.key === 'Escape') {
-    close();
+    if(!resultSaveBusy){pendingGuestResultSave=null;close();}
     $('.sidebar')?.classList.remove('open')
   }
   if(e.key === 'Tab' && $('#modal').children.length) {
