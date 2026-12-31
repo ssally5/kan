@@ -1,0 +1,116 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/api/health",
+      "destination": "/api/index?route=health"
+    },
+    {
+      "source": "/api/dictionary/search",
+      "destination": "/api/index?route=dictionary/search"
+    },
+    {
+      "source": "/api/auth/signup",
+      "destination": "/api/index?route=auth/signup"
+    },
+    {
+      "source": "/api/auth/login",
+      "destination": "/api/index?route=auth/login"
+    },
+    {
+      "source": "/api/auth/me",
+      "destination": "/api/index?route=auth/me"
+    },
+    {
+      "source": "/api/auth/logout",
+      "destination": "/api/index?route=auth/logout"
+    },
+    {
+      "source": "/api/account/state",
+      "destination": "/api/index?route=account/state"
+    },
+    {
+      "source": "/api/account/profile",
+      "destination": "/api/index?route=account/profile"
+    },
+    {
+      "source": "/api/account/password",
+      "destination": "/api/index?route=account/password"
+    },
+    {
+      "source": "/api/account",
+      "destination": "/api/index?route=account"
+    },
+    {
+      "source": "/api/saved",
+      "destination": "/api/index?route=saved"
+    },
+    {
+      "source": "/api/saved/add",
+      "destination": "/api/index?route=saved/add"
+    },
+    {
+      "source": "/api/saved/remove",
+      "destination": "/api/index?route=saved/remove"
+    },
+    {
+      "source": "/api/folders",
+      "destination": "/api/index?route=folders"
+    },
+    {
+      "source": "/api/folders/create",
+      "destination": "/api/index?route=folders/create"
+    },
+    {
+      "source": "/api/folders/rename",
+      "destination": "/api/index?route=folders/rename"
+    },
+    {
+      "source": "/api/folders/delete",
+      "destination": "/api/index?route=folders/delete"
+    },
+    {
+      "source": "/api/folders/contents",
+      "destination": "/api/index?route=folders/contents"
+    },
+    {
+      "source": "/api/folders/memberships",
+      "destination": "/api/index?route=folders/memberships"
+    },
+    {
+      "source": "/api/folders/remove-membership",
+      "destination": "/api/index?route=folders/remove-membership"
+    },
+    {
+      "source": "/api/folders/union",
+      "destination": "/api/index?route=folders/union"
+    },
+    {
+      "source": "/api/quiz/count",
+      "destination": "/api/index?route=quiz/count"
+    },
+    {
+      "source": "/api/quiz/generate",
+      "destination": "/api/index?route=quiz/generate"
+    },
+    {
+      "source": "/api/quiz/draft",
+      "destination": "/api/index?route=quiz/draft"
+    },
+    {
+      "source": "/api/quiz/draft/save",
+      "destination": "/api/index?route=quiz/draft/save"
+    },
+    {
+      "source": "/api/quiz/draft/delete",
+      "destination": "/api/index?route=quiz/draft/delete"
+    },
+    {
+      "source": "/api/quiz/save-folder",
+      "destination": "/api/index?route=quiz/save-folder"
+    }
+  ]
+}

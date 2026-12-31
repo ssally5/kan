@@ -23,9 +23,9 @@ export const words = [
 ].map((w, id) => ({id, ch:w[0], tr:w[1], py:w[2], en:w[3], hsk:w[4], ex:w[5], translation:w[6]}));
 export const layouts = [['Chinese', ['ch'], ['py', 'en']], ['Pinyin', ['py'], ['ch', 'en']], ['English', ['en'], ['ch', 'py']], ['Chinese + Pinyin', ['ch', 'py'], ['en']], ['Chinese + English', ['ch', 'en'], ['py']], ['Pinyin + English', ['py', 'en'], ['ch']]];
 export const freshState = () => ({
-  saved:new Set([0, 2, 3, 4, 6, 7, 10, 11, 14, 15, 16, 17]),
-  folders:[{id:1, name:'Everyday essentials', words:[0, 2, 3, 6, 7, 10, 11]}, {id:2, name:'Out & about', words:[3, 14, 15]}, {id:3, name:'Words to remember', words:[4, 16, 17]}],
-  review:Object.fromEntries([0, 2, 3, 4, 6, 7].map((id, i) => [id, {level:i%3, due:0}])),
+  saved:new Set(),
+  folders:[],
+  review:{},
   completed:[],
   history:[]
 });
