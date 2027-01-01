@@ -257,7 +257,7 @@ async function savePanel(id) {
       folder.words=contents.entries.map(entry=>dictionaryIdToIndex.get(String(entry.id))).filter(index=>index!==undefined);
     } catch(error){folder.words=[];}
   }
-  modal(`<h2>${saved?'Manage':'Save'} ${esc(ch(w))}</h2><p class="muted">Select folders for this word.</p>${state.folders.filter(f=>!f.system&&!f.id.startsWith('hsk:')).map(f => `<label class="check"><input type="checkbox" name="savefolder" value="${f.id}" ${f.words.includes(id) ? 'checked':''}>${esc(f.name)}</label>`).join('')}<label>New folder (optional)</label><input id="newfolder" class="full" placeholder="Folder name"><label class="check"><input id="addreview" type="checkbox" ${state.review[id] ? 'checked':''}>Add to spaced review</label><p class="muted">Words without a folder appear in Unorganized.</p>${btn(saved?'Update':'Save word', 'save-word:' + id, 'primary full')}${saved ? btn('Unsave permanent word', 'unsave-confirm:'+dbId, 'danger ghost full'):''}`)
+  modal(`<h2>${saved?'Manage':'Save'} ${esc(ch(w))}</h2><p class="muted">Select folders for this word.</p>${state.folders.filter(f=>!f.system&&!f.id.startsWith('hsk:')).map(f => `<label class="check"><input type="checkbox" name="savefolder" value="${f.id}" ${f.words.includes(id) ? 'checked':''}>${esc(f.name)}</label>`).join('')}<label>New folder (optional)</label><input id="newfolder" class="full" placeholder="Folder name"><p class="muted">Words without a folder appear in Unorganized.</p>${btn(saved?'Update':'Save word', 'save-word:' + id, 'primary full')}${!state.review[id]?btn('Add to Spaced Review','enroll-word:'+id,'full'):''}${saved ? btn('Unsave permanent word', 'unsave-confirm:'+dbId, 'danger ghost full'):''}`)
 }
 function savedPageLegacy() {
   if(folder==='overview'){
@@ -298,7 +298,7 @@ function liveReviewPage() {
   if(!signedInUsername)return heading('Spaced Review')+protectedPage();
   const d=reviewDashboard||{due:0,active:0,completed:0,levels:[0,0,0,0,0,0],nextReview:null};
   const next=d.nextReview?(schedule==='days'?`Next scheduled: ${esc(d.nextReview)}`:`Next scheduled session: ${d.nextReview.session}`):'No future reviews scheduled.';
-  return heading('Spaced Review')+`<div class="card study"><div class="row spread"><div><h2>${d.due} ${schedule==='days'?'words due today':'words due this session'}</h2><p>Overdue words stay eligible. ${next}</p></div><div><label for="review-count">Words this time</label><input id="review-count" type="number" min="1" max="${Math.max(1,d.due)}" value="${Math.max(1,d.due)}" style="width:85px"></div></div>${btn(d.due?'Start review':'Practice early', 'start-review', 'primary')}${d.due===0&&schedule==='sessions'&&d.active?btn('Advance empty pass','advance-empty-review','small'):''}</div><div class="toolbar">${btn('Add words or folders', 'add-backlog')}${btn('Manage backlog', 'manage-backlog')}${btn('Completed Backlog: '+d.completed, 'completed')}${btn('Review settings','account')}</div><div class="sectiontitle"><h2>Review levels</h2><span>${schedule==='days'?'Calendar days':'Review sessions'}</span></div><div class="levels">${intervals.map((n,i)=>`<div class="card level"><small>LEVEL ${i+1}</small><strong>${d.levels?.[i]||0}</strong><small>${n} ${schedule}</small></div>`).join('')}</div><div class="notice">Wrong resets to Level 1. Right repeats the current level. Easy advances one level. Easy on an eligible Level 6 card graduates it.</div><label for="review-layout">Flashcard layout</label>${layoutSelect('review-layout')}<div class="stats"><div><strong>${d.active}</strong><small>active words</small></div><div><strong>${d.completed}</strong><small>completed backlog</small></div><div><strong>${d.completedSessions||0}</strong><small>completed passes</small></div></div>`
+  return heading('Spaced Review')+`<div class="card study"><div class="row spread"><div><h2>${d.due} ${schedule==='days'?'words due today':'words due this session'}</h2><p>Overdue words stay eligible. ${next}</p></div><div><label for="review-count">Words this time</label><input id="review-count" type="number" min="1" max="${Math.max(1,d.due)}" value="${Math.max(1,d.due)}" style="width:85px"></div></div>${btn(d.due?'Start review':'Practice early', 'start-review', 'primary')}${d.due===0&&schedule==='sessions'&&d.active?btn('Advance empty pass','advance-empty-review','small'):''}</div><div class="toolbar">${btn('Add words or folders', 'add-backlog')}${btn('All backlog', 'manage-backlog')}${btn('Completed Backlog: '+d.completed, 'completed')}${btn('Review settings','account')}</div><div class="sectiontitle"><h2>Review levels</h2><span>${schedule==='days'?'Calendar days':'Review sessions'}</span></div><div class="levels">${intervals.map((n,i)=>`<div class="card level"><small>LEVEL ${i+1}</small><strong>${d.levels?.[i]||0}</strong><small>${n} ${schedule}</small></div>`).join('')}</div><div class="notice">Wrong resets to Level 1. Right repeats the current level. Easy advances one level. Easy on an eligible Level 6 card graduates it.</div><label for="review-layout">Flashcard layout</label>${layoutSelect('review-layout')}<div class="stats"><div><strong>${d.active}</strong><small>active words</small></div><div><strong>${d.completed}</strong><small>completed backlog</small></div><div><strong>${d.completedSessions||0}</strong><small>completed passes</small></div></div>`
 }
 function layoutSelect(id) {
   const selected=id.includes('review')?preferences.defaultReviewLayout:preferences.defaultQuizLayout;
@@ -833,7 +833,7 @@ async function action(a) {
         const dbId=words[id]?.dbId;
         if(!dbId)return toast('This word is not linked to a dictionary entry.');
         try{
-          if($('#addreview')?.checked)await enrollReviewWords([dbId]);else await addSavedWord(dbId);
+      await addSavedWord(dbId);
           state.saved.add(String(dbId));
           let chosen=[...document.querySelectorAll('[name=savefolder]:checked')].map(x=>x.value);
           const name=$('#newfolder')?.value.trim();
@@ -845,7 +845,6 @@ async function action(a) {
           await loadSavedWords();
           await loadFolders();
         }catch(error){return toast(error.message||'Could not save word.');}
-        if($('#addreview').checked)await refreshReviewState();
         close();
         render();
         toast('Saved word updated.');
@@ -977,8 +976,10 @@ async function action(a) {
         break
       }
     case'manage-backlog':
-      modal(`<h2>Active backlog</h2>${intervals.map((_, i) => {const ids=Object.keys(state.review).filter(id=>state.review[id].level===i);return `<h3>Level ${i+1} · ${ids.length} words</h3>${ids.map(id=>{const card=state.review[id],due=schedule==='days'?(card.due?`Due ${esc(card.due)}`:'Due now'):((Number(card.due)||0)<=sessionNumber+1?'Due this session':`Due session ${Number(card.due)}`);return `<div class="row spread"><span>${esc(ch(words[id]))}<small class="muted">${due}</small></span>${btn('Remove','remove-backlog:'+id,'small danger')}</div>`}).join('')||'<p class="muted">No words at this level.</p>'}`}).join('')}`);
+      {const ids=Object.keys(state.review);modal(`<h2>All backlog · ${ids.length}</h2>${ids.map(id=>{const w=words[id];return `<div class="row spread backlog-row"><span class="backlog-word"><strong>${esc(ch(w))}</strong><small class="muted">${esc(w?.en||'')}</small></span><span class="backlog-actions">${btn('Edit notes','edit-annotation:'+id,'small')}${btn('Remove','remove-backlog:'+id,'small danger')}</span></div>`}).join('')||'<p class="muted">No words in the backlog.</p>'}`);}
       break;
+    case'enroll-word':
+      try{await enrollReviewWords([words[+v].dbId]);await refreshReviewState();close();render();toast('Added to spaced review.');}catch(error){toast(error.message||'Could not add word to spaced review.');}break;
     case'remove-backlog':
       await removeReviewWord(state.review[v]?.dbId||words[+v]?.dbId);await refreshReviewState();
       render();
