@@ -6,6 +6,8 @@ export const getDueReviewCards=limit=>api(`/review/due?limit=${encodeURIComponen
 export const getCompletedReviewCards=()=>api('/review/completed');
 export const enrollReviewWords=(entryIds,readdCompleted=false)=>api('/review/enroll',{method:'POST',body:{entryIds:entryIds.map(String),timeZone:timeZone(),readdCompleted}});
 export const enrollReviewFolders=folderIds=>api('/review/enroll-folders',{method:'POST',body:{folderIds,timeZone:timeZone()}});
+export const previewReviewSources=folderIds=>api('/review/preview-sources',{method:'POST',body:{folderIds}});
+export const enrollReviewSources=(folderIds,restartCompleted=false)=>api('/review/enroll-sources',{method:'POST',body:{folderIds,restartCompleted,timeZone:timeZone()}});
 export const removeReviewWord=entryId=>api('/review/remove',{method:'POST',body:{entryId:String(entryId)}});
 export const gradeReviewWord=(entryId,grade,version)=>api('/review/grade',{method:'POST',body:{entryId:String(entryId),grade,version,timeZone:timeZone()}});
 export const saveReviewSettings=(mode,intervals)=>api('/review/settings',{method:'PUT',body:{mode,intervals,timeZone:timeZone()}});

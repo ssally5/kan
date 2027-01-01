@@ -29,7 +29,7 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
       if(url==='/api/preferences')data={characterScript:'simplified',defaultQuizLayout:0,defaultReviewLayout:0};
       if(url==='/api/account/state')data={review:{},completed:[],history:[],preferences:null};
       if(url.startsWith('/api/saved?'))data={entries:[]};
-      if(url==='/api/folders')data=folders;
+      if(url==='/api/folders')data=[...folders,...Array.from({length:6},(_,i)=>({folderId:`hsk:${i+1}`,name:`HSK ${i+1}`,word_count:2,system:true}))];
       if(url==='/api/folders/contents')data={entries:[]};
       if(url==='/api/quiz/count')data={available:2};
       if(url==='/api/quiz/generate')data={available:2,entries};
@@ -65,6 +65,8 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
       await wait(()=>q('.account')?.textContent.includes('learner'));
       q('[data-nav=quiz]').click();
       await wait(()=>q('[data-action=start-quiz]'));
+      q('[name=quizfolder][value="hsk:1"]').click();
+      await wait(()=>q('#quiz-available')?.textContent.includes('2 unique'));
       q('[data-action=start-quiz]').click();
       await wait(()=>q('[data-action="grade:Wrong"]'));
       q('[data-action="grade:Wrong"]').click();
@@ -115,7 +117,7 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
       if(url==='/api/preferences')data={characterScript:'traditional',defaultQuizLayout:0,defaultReviewLayout:0};
       if(url==='/api/account/state')data={history:[],historyAvailable:false};
       if(url.startsWith('/api/saved?'))data={entries:[]};
-      if(url==='/api/folders')data=[];
+      if(url==='/api/folders')data=Array.from({length:6},(_,i)=>({folderId:`hsk:${i+1}`,name:`HSK ${i+1}`,word_count:1,system:true}));
       if(url==='/api/quiz/count')data={available:1};
       if(url==='/api/quiz/generate')data={available:1,entries:[entry]};
       return {ok:true,status:200,json:async()=>data};
@@ -129,6 +131,8 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
       await wait(()=>q('[data-nav=quiz]'));
       q('[data-nav=quiz]').click();
       await wait(()=>q('[data-action=start-quiz]'));
+      q('[name=quizfolder][value="hsk:1"]').click();
+      await wait(()=>q('#quiz-available')?.textContent.includes('1 unique'));
       q('[data-action=start-quiz]').click();
       await wait(()=>q('[data-action="grade:Wrong"]'));
       q('[data-action="grade:Wrong"]').click();
@@ -154,6 +158,7 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
   w.fetch=async(url,options)=>{
     requests.push({url,body:options.body && JSON.parse(options.body)});
     let data=null;
+    if(url==='/api/folders')data=Array.from({length:6},(_,i)=>({folderId:`hsk:${i+1}`,name:`HSK ${i+1}`,word_count:2,system:true}));
     if(url==='/api/quiz/count')data={available:2};
     if(url==='/api/quiz/generate')data={available:2,entries};
     return {ok:true,status:200,json:async()=>data};
@@ -162,14 +167,17 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
   const click=selector=>{assert.ok(q(selector),selector);q(selector).click();};
   const wait=async predicate=>{
     for(let i=0;i<200 && !predicate();i++)await new Promise(resolve=>setTimeout(resolve,10));
-    assert.ok(predicate(),'Expected quiz UI update');
+    assert.ok(predicate(),`Expected quiz UI update: ${q('#toast')?.textContent||''} ${q('#content')?.textContent||''}`);
   };
   try {
     w.eval(source);
     await wait(()=>q('[data-nav=quiz]'));
     click('[data-nav=quiz]');
+    await wait(()=>q('[name=quizfolder][value="hsk:1"]'));
+    q('[name=quizfolder][value="hsk:1"]').click();
     await wait(()=>q('#quiz-available')?.textContent.includes('2 unique'));
     for(let layout=0;layout<6;layout++){
+      if(!q('[name=quizfolder][value="hsk:1"]').checked){q('[name=quizfolder][value="hsk:1"]').click();await wait(()=>q('#quiz-available')?.textContent.includes('2 unique'));}
       q('#quiz-layout').value=String(layout);
       click('[data-action=start-quiz]');
       await wait(()=>q('[data-action="grade:Right"]'));
@@ -184,6 +192,8 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
     q('#quiz-length').value='Custom';
     q('#quiz-length').dispatchEvent(new w.Event('change',{bubbles:true}));
     q('#custom-length').value='10';
+    q('[name=quizfolder][value="hsk:1"]').click();
+    await wait(()=>q('#quiz-available')?.textContent.includes('2 unique'));
     click('[data-action=start-quiz]');
     await wait(()=>q('[data-action="grade:Right"]'));
     assert.equal(requests.filter(r=>r.url==='/api/quiz/generate').at(-1).body.length,10);
@@ -213,7 +223,7 @@ test('guest quiz renders every layout, prevents double grading and shows accurat
     click('[data-action=missed]');
     await wait(()=>q('#content').textContent.includes('Card 1 of 1'));
     click('[data-action=exit-quiz]');
-    await wait(()=>q('#quiz-source'));
+    await wait(()=>q('#quiz-layout'));
     assert.ok(!requests.some(r=>r.url.startsWith('/api/quiz/draft')));
     assert.deepEqual(errors,[]);
   } finally {w.close();}

@@ -13,10 +13,11 @@
     "build": "vite build",
     "start": "node --env-file-if-exists=.env server/local.js --production",
     "db:setup": "node --env-file-if-exists=.env scripts/setup-db.js",
+    "db:migrate:002": "node --env-file-if-exists=.env scripts/apply-002-migration.js",
     "db:import": "node --env-file-if-exists=.env scripts/import-db.js",
     "db:seed-demo": "node --env-file-if-exists=.env scripts/seed-demo.js",
     "test": "node --test tests/*.test.js",
-    "test:ui": "npm run build && node --test tests/ui.smoke.js tests/quiz-ui.smoke.js"
+    "test:ui": "npm run build && node --test tests/ui.smoke.js tests/quiz-ui.smoke.js tests/folder-annotation-ui.smoke.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

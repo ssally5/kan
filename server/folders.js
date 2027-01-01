@@ -7,10 +7,16 @@ const validateFolder=(folderId)=>{if(typeof folderId!=='string'||!uuid.test(fold
 const validateEntry=entryId=>{if((typeof entryId!=='string'&&typeof entryId!=='number')||!/^\d+$/.test(String(entryId)))throw err(400,'Invalid dictionary entry ID.');return String(entryId);};
 
 export async function listFolders(db,userId) {
-  const {rows}=await db.query(`SELECT f.folder_id,f.name,f.created_at,count(fw.entry_id)::int AS word_count
+  const custom=userId?await db.query(`SELECT f.folder_id,f.name,f.created_at,count(fw.entry_id)::int AS word_count
     FROM kan_folders f LEFT JOIN kan_folder_words fw ON fw.user_id=f.user_id AND fw.folder_id=f.folder_id
-    WHERE f.user_id=$1 GROUP BY f.folder_id,f.name,f.created_at ORDER BY f.created_at ASC,f.folder_id ASC`,[userId]);
-  return rows.map(r=>({...r,folderId:r.folder_id}));
+    WHERE f.user_id=$1 GROUP BY f.folder_id,f.name,f.created_at ORDER BY f.created_at ASC,f.folder_id ASC`,[userId]):{rows:[]};
+  const hsk=await db.query('SELECT hsk_level,count(*)::int word_count FROM hsk_vocabulary WHERE hsk_level BETWEEN 1 AND 6 GROUP BY hsk_level ORDER BY hsk_level');
+  const systems=userId?await db.query(`SELECT count(*) FILTER(WHERE true)::int all_count,count(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM kan_folder_words fw WHERE fw.user_id=s.user_id AND fw.entry_id=s.entry_id))::int unorganized_count FROM kan_saved_words s WHERE s.user_id=$1`,[userId]):{rows:[{all_count:0,unorganized_count:0}]};
+  const system=systems.rows[0];return [
+    ...(userId?[{folderId:'system:all',name:'All Saved Words',word_count:system.all_count,system:true},{folderId:'system:unorganized',name:'Unorganized',word_count:system.unorganized_count,system:true}]:[]),
+    ...custom.rows.map(r=>({...r,folderId:r.folder_id,system:false})),
+    ...Array.from({length:6},(_,i)=>({folderId:`hsk:${i+1}`,name:`HSK ${i+1}`,word_count:hsk.rows.find(row=>row.hsk_level===i+1)?.word_count||0,system:true}))
+  ];
 }
 export async function createFolder(db,userId,name) {
   const value=validateName(name);
@@ -37,7 +43,21 @@ export async function deleteFolders(db,userId,folderIds) {
   const {rowCount}=await db.query('DELETE FROM kan_folders WHERE user_id=$1 AND folder_id=ANY($2::uuid[])',[userId,ids]);
   return {deleted:Number(rowCount||0)};
 }
-export async function listFolderContents(db,userId,folderId) {
+export async function listFolderContents(db,userId,folderId,options={}) {
+  if(folderId==='system:all'||folderId==='system:unorganized'){
+    if(!userId)throw err(401,'Sign in to view saved vocabulary.');const onlyUnorganized=folderId==='system:unorganized',limit=Math.min(500,Math.max(1,Math.floor(Number(options.limit)||100))),offset=Math.max(0,Math.floor(Number(options.offset)||0));
+    const {rows}=await db.query(`SELECT d.id,d.simplified,d.traditional,d.pinyin,d.definitions,COALESCE(d.hsk_level,h.hsk_level) hsk_level,s.saved_at added_at
+      FROM kan_saved_words s JOIN dictionary_entries d ON d.id=s.entry_id LEFT JOIN hsk_vocabulary h ON h.simplified=d.simplified
+      WHERE s.user_id=$1 AND ($2::boolean=false OR NOT EXISTS(SELECT 1 FROM kan_folder_words fw WHERE fw.user_id=s.user_id AND fw.entry_id=s.entry_id))
+      ORDER BY s.saved_at DESC,d.id LIMIT $3 OFFSET $4`,[userId,onlyUnorganized,limit,offset]);return {folderId,name:onlyUnorganized?'Unorganized':'All Saved Words',entries:rows.map(row=>({...row,id:String(row.id)})),hasMore:rows.length===limit,offset};
+  }
+  if(typeof folderId==='string'&&/^hsk:[1-6]$/.test(folderId)){
+    const level=Number(folderId.slice(4)),limit=Math.min(500,Math.max(1,Math.floor(Number(options.limit)||100))),offset=Math.max(0,Math.floor(Number(options.offset)||0));const {rows}=await db.query(`SELECT d.id,d.simplified,d.traditional,d.pinyin,d.definitions,h.hsk_level,h.frequency
+      FROM hsk_vocabulary h JOIN LATERAL (SELECT d.* FROM dictionary_entries d WHERE d.simplified=h.simplified ORDER BY
+      CASE WHEN NOT EXISTS(SELECT 1 FROM unnest(d.definitions) x WHERE lower(btrim(x)) ~ '^(variant of|old variant of|archaic variant of|unofficial variant of|dialect variant of|rare variant of|surname|abbr\\. for|archaic form of)') THEN 0 ELSE 1 END,
+      CASE WHEN h.pinyin_variants IS NOT NULL AND lower(d.pinyin)=lower(split_part(h.pinyin_variants,' | ',1)) THEN 0 WHEN h.pinyin_variants IS NOT NULL AND kan_pinyin_key(split_part(h.pinyin_variants,' | ',1)) IN(d.pinyin_key,d.numbered_key) THEN 1 ELSE 2 END,
+      d.id LIMIT 1) d ON true WHERE h.hsk_level=$1 ORDER BY h.frequency ASC NULLS LAST,char_length(d.simplified),d.id LIMIT $2 OFFSET $3`,[level,limit,offset]);return {folderId,name:`HSK ${level}`,entries:rows.map(row=>({...row,id:String(row.id)})),hasMore:rows.length===limit,offset};
+  }
   const id=validateFolder(folderId);
   const folder=await db.query('SELECT folder_id,name FROM kan_folders WHERE user_id=$1 AND folder_id=$2',[userId,id]);
   if(!folder.rows.length)throw err(404,'Folder not found.');

@@ -15,7 +15,7 @@ function sourceInput(source) {
   }
   if (source.type==='folders') {
     if (!Array.isArray(source.folderIds) || !source.folderIds.length || source.folderIds.length>1000 ||
-        !source.folderIds.every(id=>typeof id==='string' && uuid.test(id)))
+        !source.folderIds.every(id=>typeof id==='string' && (uuid.test(id)||/^hsk:[1-6]$/.test(id)||['system:all','system:unorganized'].includes(id))))
       throw error(400,'Choose at least one valid folder.');
     return {type:'folders',folderIds:[...new Set(source.folderIds)]};
   }
@@ -23,9 +23,8 @@ function sourceInput(source) {
 }
 
 async function checkFolders(db,userId,ids) {
-  if (!userId) throw error(401,'Sign in to quiz folder words.');
-  const {rows}=await db.query('SELECT folder_id FROM kan_folders WHERE user_id=$1 AND folder_id=ANY($2::uuid[])',[userId,ids]);
-  if (rows.length!==ids.length) throw error(403,'One or more folders do not belong to this account.');
+  const personal=ids.filter(id=>uuid.test(id));if(personal.length&&!userId)throw error(401,'Sign in to quiz personal folders.');
+  if(personal.length){const {rows}=await db.query('SELECT folder_id FROM kan_folders WHERE user_id=$1 AND folder_id=ANY($2::uuid[])',[userId,personal]);if(rows.length!==personal.length)throw error(403,'One or more folders do not belong to this account.');}
 }
 
 const columns=`d.id::text AS id,d.simplified,d.traditional,d.pinyin,d.pinyin_numbered,d.definitions,
@@ -34,8 +33,8 @@ const commonDefinition=`NOT EXISTS (SELECT 1 FROM unnest(d.definitions) definiti
   WHERE lower(btrim(definition)) ~ '^(variant of|old variant of|archaic variant of|unofficial variant of|dialect variant of|rare variant of|surname|abbr\\. for|archaic form of)')`;
 const hskCandidates=`FROM hsk_vocabulary h
   JOIN LATERAL (
-    SELECT d.* FROM dictionary_entries d WHERE d.simplified=h.simplified AND ${commonDefinition}
-    ORDER BY
+    SELECT d.* FROM dictionary_entries d WHERE d.simplified=h.simplified
+    ORDER BY CASE WHEN ${commonDefinition} THEN 0 ELSE 1 END,
       CASE WHEN h.pinyin_variants IS NOT NULL AND (
         regexp_replace(translate(replace(lower(d.pinyin_numbered),'u:','v'),'ü','v'),'[[:space:]''’·-]+','','g') =
         regexp_replace(translate(replace(lower(split_part(h.pinyin_variants,' | ',1)),'u:','v'),'ü','v'),'[[:space:]''’·-]+','','g')
@@ -52,12 +51,11 @@ export async function available(db,userId,input) {
   const source=sourceInput(input);
   if (source.type==='folders') {
     await checkFolders(db,userId,source.folderIds);
-    const {rows}=await db.query('SELECT count(DISTINCT entry_id)::int AS count FROM kan_folder_words WHERE user_id=$1 AND folder_id=ANY($2::uuid[])',[userId,source.folderIds]);
-    return rows[0].count;
+    const {ids}=await resolveSources(db,userId,source.folderIds);return ids.length;
   }
   const {rows}=await db.query(`SELECT count(*)::int AS count FROM hsk_vocabulary h
     WHERE h.hsk_level=ANY($1::int[]) AND EXISTS
-    (SELECT 1 FROM dictionary_entries d WHERE d.simplified=h.simplified AND ${commonDefinition})`,[source.levels]);
+    (SELECT 1 FROM dictionary_entries d WHERE d.simplified=h.simplified)`,[source.levels]);
   return rows[0].count;
 }
 
@@ -69,11 +67,17 @@ export async function generate(db,userId,input,length) {
   if (!limit) return {available:count,entries:[]};
   let result;
   if (source.type==='hsk') result=await db.query(`SELECT ${columns} ${hskCandidates} ORDER BY random() LIMIT $2`,[source.levels,limit]);
-  else result=await db.query(`SELECT ${columns} FROM dictionary_entries d
-    LEFT JOIN hsk_vocabulary h ON h.simplified=d.simplified
-    WHERE d.id IN (SELECT DISTINCT entry_id FROM kan_folder_words WHERE user_id=$1 AND folder_id=ANY($2::uuid[]))
-    ORDER BY random() LIMIT $3`,[userId,source.folderIds,limit]);
+  else {const {ids}=await resolveSources(db,userId,source.folderIds);if(!ids.length)return {available:0,entries:[]};result=await db.query(`SELECT ${columns} FROM dictionary_entries d LEFT JOIN hsk_vocabulary h ON h.simplified=d.simplified WHERE d.id=ANY($1::bigint[]) ORDER BY random() LIMIT $2`,[ids,limit]);}
   return {available:count,entries:result.rows.map(row=>({...row,id:String(row.id)}))};
+}
+
+async function resolveSources(db,userId,sources){
+  const ids=new Set(),personal=sources.filter(value=>uuid.test(value));
+  if(personal.length){if(!userId)throw error(401,'Sign in to use personal folders.');await checkFolders(db,userId,personal);const rows=await db.query('SELECT DISTINCT entry_id::text id FROM kan_folder_words WHERE user_id=$1 AND folder_id=ANY($2::uuid[])',[userId,personal]);for(const row of rows.rows)ids.add(String(row.id));}
+  const hsk=sources.filter(value=>/^hsk:[1-6]$/.test(value)).map(value=>Number(value.slice(4)));
+  if(hsk.length){const rows=await db.query(`SELECT d.id::text id ${hskCandidates}`,[hsk]);for(const row of rows.rows)ids.add(String(row.id));}
+  if(sources.includes('system:all')||sources.includes('system:unorganized')){if(!userId)throw error(401,'Sign in to use saved vocabulary.');const unorganized=sources.includes('system:unorganized')&&!sources.includes('system:all');const rows=await db.query(`SELECT s.entry_id::text id FROM kan_saved_words s WHERE s.user_id=$1 AND ($2::boolean=false OR NOT EXISTS(SELECT 1 FROM kan_folder_words fw WHERE fw.user_id=s.user_id AND fw.entry_id=s.entry_id))`,[userId,unorganized]);for(const row of rows.rows)ids.add(String(row.id));}
+  return {ids:[...ids]};
 }
 
 function validateState(state) {

@@ -21,7 +21,6 @@ export function SearchPage({query,mode,results,paths,authenticated,due,saved,com
         {['Auto','English','Pinyin'].map(x=><option key={x}>{x}</option>)}
       </select>
     </div>
-    <div className="hint">Examples: {(traditional?['學習','peng you','discover','今天我們一起去學校']:['学习','peng you','discover','今天我们一起去学校']).map(q=><button key={q} data-query={q}>{q}</button>)}</div>
     <div className="columns">
       <section>
         <div className="sectiontitle"><h2 id="results-title">{query?'Search results':'Dictionary'}</h2></div>

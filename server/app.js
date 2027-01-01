@@ -6,8 +6,10 @@ import {validateCredentials,throttle,signup,login,session,logout,updateProfile,c
 import {listSaved,addSaved,removeSaved} from './saved.js';
 import {listFolders,createFolder,renameFolder,deleteFolders,listFolderContents,updateMemberships,removeMembership,unionFolderEntries} from './folders.js';
 import {available,generate,getDraft,saveDraft,deleteDraft,saveQuizFolder} from './quiz.js';
-import {getSettings,dashboard,enroll,enrollFolders,remove as removeReview,dueCards,grade,advanceEmptySession,updateSettings,completedCards} from './review.js';
+import {getSettings,dashboard,enroll,enrollFolders,enrollSources,previewEnrollment,remove as removeReview,dueCards,grade,advanceEmptySession,updateSettings,completedCards} from './review.js';
 import {getPreferences,updatePreferences} from './preferences.js';
+import {getAnnotations,saveAnnotation,restoreDefinition,removeNotes,personalizeEntries} from './annotations.js';
+import {listHistory,recordHistory,deleteHistoryItem,clearHistory} from './search-history.js';
 
 export function createApp(db = defaultDb) {
   const app = express();
@@ -60,19 +62,27 @@ export function createApp(db = defaultDb) {
     const {query,mode='Auto'} = req.body || {};
     if (typeof query !== 'string' || query.length > 200 || !['Auto','Pinyin','English'].includes(mode))
       return res.status(400).json({error:'Enter up to 200 characters and a valid search mode.'});
-    res.json(await searchDictionary(db,query,mode));
+    res.json(await personalizeEntries(db,req.account?.userId,await searchDictionary(db,query,mode)));
   });
+  app.post('/api/annotations/batch',async(req,res)=>{const account=requireAccount(req);res.json(await getAnnotations(db,account.userId,req.body?.entryIds||[]));});
+  app.post('/api/annotations/save',async(req,res)=>{const account=requireAccount(req);res.json(await saveAnnotation(db,account.userId,req.body?.entryId,req.body?.customDefinition,req.body?.notes));});
+  app.post('/api/annotations/restore',async(req,res)=>{const account=requireAccount(req);res.json(await restoreDefinition(db,account.userId,req.body?.entryId));});
+  app.post('/api/annotations/remove-notes',async(req,res)=>{const account=requireAccount(req);res.json(await removeNotes(db,account.userId,req.body?.entryId));});
+  app.get('/api/history',async(req,res)=>{const account=requireAccount(req);res.json(await listHistory(db,account.userId));});
+  app.post('/api/history',async(req,res)=>{const account=requireAccount(req);res.json(await recordHistory(db,account.userId,req.body?.query,req.body?.mode,req.body?.entryId));});
+  app.delete('/api/history/item',async(req,res)=>{const account=requireAccount(req);res.json(await deleteHistoryItem(db,account.userId,req.body?.historyId));});
+  app.delete('/api/history',async(req,res)=>{const account=requireAccount(req);res.json(await clearHistory(db,account.userId));});
   app.post('/api/quiz/count',async(req,res)=>{
     const account=req.account;
     res.json({available:await available(db,account?.userId,req.body?.source)});
   });
   app.post('/api/quiz/generate',async(req,res)=>{
     const account=req.account;
-    res.json(await generate(db,account?.userId,req.body?.source,req.body?.length));
+    const result=await generate(db,account?.userId,req.body?.source,req.body?.length);result.entries=await personalizeEntries(db,account?.userId,result.entries);res.json(result);
   });
   app.get('/api/quiz/draft',async(req,res)=>{
     const account=requireAccount(req);
-    res.json(await getDraft(db,account.userId));
+    const result=await getDraft(db,account.userId);if(result)result.entries=await personalizeEntries(db,account.userId,result.entries);res.json(result);
   });
   app.post('/api/quiz/draft/save',async(req,res)=>{
     const account=requireAccount(req);
@@ -96,7 +106,7 @@ export function createApp(db = defaultDb) {
   });
   app.get('/api/saved',async(req,res)=>{
     const account=requireAccount(req);
-    res.json(await listSaved(db,account.userId,req.query.limit,req.query.offset));
+    const result=await listSaved(db,account.userId,req.query.limit,req.query.offset);result.entries=await personalizeEntries(db,account.userId,result.entries);res.json(result);
   });
   app.post('/api/saved/add',async(req,res)=>{
     const account=requireAccount(req);
@@ -108,17 +118,18 @@ export function createApp(db = defaultDb) {
   });
   app.get('/api/review/settings',async(req,res)=>{const account=requireAccount(req);res.json(await getSettings(db,account.userId,req.query.timeZone));});
   app.put('/api/review/settings',async(req,res)=>{const account=requireAccount(req);res.json(await updateSettings(db,account.userId,req.body||{},req.body?.timeZone));});
-  app.get('/api/review/dashboard',async(req,res)=>{const account=requireAccount(req);res.json(await dashboard(db,account.userId,req.query.timeZone));});
+  app.get('/api/review/dashboard',async(req,res)=>{const account=requireAccount(req),result=await dashboard(db,account.userId,req.query.timeZone);result.activeCards=await personalizeEntries(db,account.userId,result.activeCards);result.completedCards=await personalizeEntries(db,account.userId,result.completedCards);res.json(result);});
   app.post('/api/review/enroll',async(req,res)=>{const account=requireAccount(req);res.json(await enroll(db,account.userId,req.body?.entryIds,req.body?.timeZone,req.body?.readdCompleted===true));});
   app.post('/api/review/enroll-folders',async(req,res)=>{const account=requireAccount(req);res.json(await enrollFolders(db,account.userId,req.body?.folderIds,req.body?.timeZone));});
+  app.post('/api/review/preview-sources',async(req,res)=>{const account=requireAccount(req);res.json(await previewEnrollment(db,account.userId,req.body?.folderIds));});
+  app.post('/api/review/enroll-sources',async(req,res)=>{const account=requireAccount(req);res.json(await enrollSources(db,account.userId,req.body?.folderIds,req.body?.timeZone,req.body?.restartCompleted===true));});
   app.post('/api/review/remove',async(req,res)=>{const account=requireAccount(req);res.json(await removeReview(db,account.userId,req.body?.entryId));});
-  app.get('/api/review/due',async(req,res)=>{const account=requireAccount(req);res.json(await dueCards(db,account.userId,req.query.timeZone,Number(req.query.limit)||500));});
+  app.get('/api/review/due',async(req,res)=>{const account=requireAccount(req),result=await dueCards(db,account.userId,req.query.timeZone,Number(req.query.limit)||500);res.json(await personalizeEntries(db,account.userId,result));});
   app.post('/api/review/grade',async(req,res)=>{const account=requireAccount(req);res.json(await grade(db,account.userId,req.body?.entryId,req.body?.grade,req.body?.version,req.body?.timeZone));});
   app.post('/api/review/advance-empty',async(req,res)=>{const account=requireAccount(req);res.json(await advanceEmptySession(db,account.userId));});
-  app.get('/api/review/completed',async(req,res)=>{const account=requireAccount(req);res.json(await completedCards(db,account.userId));});
+  app.get('/api/review/completed',async(req,res)=>{const account=requireAccount(req),result=await completedCards(db,account.userId);res.json(await personalizeEntries(db,account.userId,result));});
   app.get('/api/folders',async(req,res)=>{
-    const account=requireAccount(req);
-    res.json(await listFolders(db,account.userId));
+    res.json(await listFolders(db,req.account?.userId||null));
   });
   app.post('/api/folders/create',async(req,res)=>{
     const account=requireAccount(req);
@@ -134,7 +145,7 @@ export function createApp(db = defaultDb) {
   });
   app.post('/api/folders/contents',async(req,res)=>{
     const account=requireAccount(req);
-    res.json(await listFolderContents(db,account.userId,req.body?.folderId));
+    const result=await listFolderContents(db,account.userId,req.body?.folderId,req.body||{});result.entries=await personalizeEntries(db,account.userId,result.entries);res.json(result);
   });
   app.post('/api/folders/memberships',async(req,res)=>{
     const account=requireAccount(req);

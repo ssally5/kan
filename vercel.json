@@ -4,6 +4,14 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "rewrites": [
+    {"source":"/api/annotations/batch","destination":"/api/index?route=annotations/batch"},
+    {"source":"/api/annotations/save","destination":"/api/index?route=annotations/save"},
+    {"source":"/api/annotations/restore","destination":"/api/index?route=annotations/restore"},
+    {"source":"/api/annotations/remove-notes","destination":"/api/index?route=annotations/remove-notes"},
+    {"source":"/api/history/item","destination":"/api/index?route=history/item"},
+    {"source":"/api/history","destination":"/api/index?route=history"},
+    {"source":"/api/review/preview-sources","destination":"/api/index?route=review/preview-sources"},
+    {"source":"/api/review/enroll-sources","destination":"/api/index?route=review/enroll-sources"},
     {
       "source": "/api/health",
       "destination": "/api/index?route=health"

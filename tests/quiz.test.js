@@ -40,7 +40,8 @@ test('database quiz generation, drafts, ownership and result folders',async()=>{
     assert.equal((await (await request('/api/quiz/generate',{source,length:2})).json()).entries.length,2);
     assert.equal((await request('/api/quiz/generate',{source,length:0})).status,400);
     assert.equal((await request('/api/quiz/count',{source:{type:'hsk',levels:[]}})).status,400);
-    assert.equal((await (await request('/api/quiz/generate',{source:{type:'hsk',levels:[6]},length:null})).json()).entries.length,0);
+    const fallbackHsk=await (await request('/api/quiz/generate',{source:{type:'hsk',levels:[6]},length:null})).json();
+    assert.equal(fallbackHsk.entries.length,1);
     assert.equal((await request('/api/quiz/draft')).status,401);
     const signup=await request('/api/auth/signup',{username:'quizuser',password:'strong-password'});
     assert.equal(signup.status,201);

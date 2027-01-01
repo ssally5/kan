@@ -20,8 +20,10 @@ import {
 import {getSavedWords,addSavedWord,removeSavedWord} from './saved-service.js';
 import {listFolders,createFolder,renameFolder,deleteFolders,getFolderContents,updateFolderMemberships,removeFolderMembership} from './folder-service.js';
 import {countQuiz,generateQuiz,getQuizDraft,saveQuizDraft,deleteQuizDraft,saveQuizFolder} from './quiz-service.js';
-import {getReviewDashboard,enrollReviewWords,enrollReviewFolders,removeReviewWord,gradeReviewWord,saveReviewSettings,getDueReviewCards,advanceEmptyReviewSession} from './review-service.js';
+import {getReviewDashboard,enrollReviewWords,enrollReviewFolders,enrollReviewSources,previewReviewSources,removeReviewWord,gradeReviewWord,saveReviewSettings,getDueReviewCards,advanceEmptyReviewSession} from './review-service.js';
 import {getPreferences,updatePreferences} from './preferences-service.js';
+import {getAnnotations,saveAnnotation,restoreDefinition} from './annotation-service.js';
+import {getSearchHistory,recordSearch,deleteSearchHistoryItem,clearSearchHistory} from './history-service.js';
 const $ = s => document.querySelector(s), esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 const paths = {
   search:'<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',
@@ -44,6 +46,9 @@ let savedEntries = [];
 let savedLoading = false;
 let savedError = '';
 let folderContents=[];
+let folderContentsHasMore=false,folderContentsOffset=0;
+let folderContentsLoading=false,folderContentsError='';
+let folderContentsName='';
 let quizBusy=false, quizCountRequest=0, pendingQuizStart=null, quizDraftKnown=false, lastQuizGradeAt=0;
 let accountRecoveryEmail = '';
 let accountRecoveryEmailVerified = false;
@@ -53,6 +58,8 @@ let preferences=defaultPreferences(), savedPreferences=defaultPreferences(), pre
 let preferenceError='';
 let pendingGuestResultSave=null, resultSaveBusy=false;
 let legacyHistoryAvailable=false, historySaveTimer;
+let annotationCache=new Map(), currentAnnotation=null, currentAnnotationWord=null, historyRequest=0,annotationBusy=false;
+let pendingReviewSource=null,reviewActionBusy=false;
 
 const accountLabel = () =>
   signedInUsername ? esc(signedInUsername) : 'Guest';
@@ -61,7 +68,7 @@ let state = freshState(),
   page = 'search',
   query = '',
   mode = 'Auto',
-  folder = 'all',
+  folder = 'overview',
   selectedFolders = new Set(),
   selecting = false,
   intervals = [1, 2, 3, 5, 7, 10],
@@ -82,7 +89,7 @@ const displayChinese=(w,script=preferences.characterScript)=>{
   return script==='traditional' ? traditionalForm || simplified : simplified || traditionalForm;
 };
 const ch = w => displayChinese(w), dueIds = () => Object.keys(state.review).map(Number).filter(id => schedule==='days' ? (!state.review[id].due || String(state.review[id].due)<=new Intl.DateTimeFormat('en-CA').format(new Date())) : (reviewDashboard?.passRemaining ? reviewDashboard.passRemaining.includes(String(state.review[id].dbId)) : (!state.review[id].due || Number(state.review[id].due)<=sessionNumber+1)));
-const btn = (text, action, cls = '') => `<button class="${cls}" data-action="${action}">${text}</button>`;
+const btn = (text, action, cls = '') => `<button class="${cls}" data-action="${action}" ${action==='save-results:missed'&&quiz?.results?.every(result=>result.grade!=='Wrong')?'disabled':''} ${action.startsWith('save-annotation:')&&annotationBusy?'disabled':''}>${text}</button>`;
 function toast(t) {
   $('#toast').textContent = t;
   $('#toast').style.display = 'block';
@@ -184,9 +191,9 @@ function scheduleDictionarySearch() {
           index = words.length;
           dictionaryIdToIndex.set(entry.id, index);
           words.push({id:index, dbId:entry.id, ch:entry.simplified, tr:entry.traditional,
-            py:entry.pinyin, en:(entry.definitions || []).join('; '), hsk:entry.hsk_level,
+            py:entry.pinyin, en:entry.display_definition||(entry.definitions || []).join('; '), originalEn:(entry.definitions||[]).join('; '), notes:entry.personal_notes||null, hsk:entry.hsk_level,
             ex:'', translation:''});
-        }
+        } else {words[index].originalEn=(entry.definitions||[]).join('; ');words[index].en=entry.display_definition||words[index].originalEn;words[index].notes=entry.personal_notes||null;}
         return index;
       });
       remoteSearchIndices = indices;
@@ -214,7 +221,7 @@ function tokens(text, origin = 'Chinese') {
   }
   return `<div class="tokens">${out}</div>`
 }
-function openWord(id, origin = 'Chinese', nested = false) {
+function openWordLegacy(id, origin = 'Chinese', nested = false) {
   if(!nested)detailStack = [];
   detailStack.push({id, origin});
   if(signedInUsername) {
@@ -228,6 +235,15 @@ function openWord(id, origin = 'Chinese', nested = false) {
   const isTraditional=preferences.characterScript==='traditional', alternate=isTraditional?w.ch:w.tr;
   modal(`${detailStack.length > 1 ? btn('← Back to previous word', 'detail-back', 'ghost small'):''}<div class="detailhan">${esc(ch(w))}</div><div class="row spread"><span class="pinyin" style="font-size:18px">${esc(w.py)}</span><span class="hsk">${w.hsk ? 'HSK ' + w.hsk : 'HSK level unavailable'}</span></div>${alternate && alternate!==ch(w)?`<div class="muted">${isTraditional?'Simplified':'Traditional'}: ${esc(alternate)}</div>`:''}<div class="detaildefs">${esc(w.en)}</div>${w.ex ? `<div class="eyebrow">IN CONTEXT</div><div class="example">${tokens(w.ex, origin)}<span class="muted">${esc(w.translation)}</span></div>` : ''}<div class="toolbar">${dbId ? btn(saved?'Manage saved word':'＋ Save word', 'save-panel:' + id, 'primary full'):''}</div>`)
 }
+function openWord(id, origin='Chinese', nested=false){
+  if(!nested)detailStack=[];detailStack.push({id,origin});const w=words[id];if(!w)return;
+  if(signedInUsername){state.history=state.history.filter(x=>x.id!==id);state.history.unshift({id,origin});recordSearch(query||w.ch||'',origin==='Chinese'?'Auto':origin,w.dbId||null).then(result=>{const item=state.history.find(entry=>entry.id===id);if(item&&result.historyId)item.historyId=result.historyId;}).catch(()=>{});}
+  currentAnnotation=null;currentAnnotationWord=id;
+  const dbId=w.dbId?String(w.dbId):null,saved=dbId&&state.saved.has(dbId),traditional=preferences.characterScript==='traditional',alternate=traditional?w.ch:w.tr;
+  modal(`${detailStack.length>1?btn('Back to previous word','detail-back','ghost small'):''}<div class="detailhan">${esc(ch(w))}</div><div class="row spread"><span class="pinyin" style="font-size:18px">${esc(w.py)}</span><span class="hsk">${w.hsk?'HSK '+w.hsk:'HSK level unavailable'}</span></div>${alternate&&alternate!==ch(w)?`<div class="muted">${traditional?'Simplified':'Traditional'}: ${esc(alternate)}</div>`:''}<div class="detaildefs">${esc(w.en)}</div>${w.originalEn&&w.originalEn!==w.en?`<details><summary>View Original Definition</summary><div class="detaildefs">${esc(w.originalEn)}</div></details>`:''}${w.notes?`<section class="personal-notes"><strong>My notes</strong><div>${esc(w.notes)}</div></section>`:''}${dbId?btn('✎ Edit Definition & Notes','edit-annotation:'+id,'ghost small'):''}${w.ex?`<div class="eyebrow">IN CONTEXT</div><div class="example">${tokens(w.ex,origin)}<span class="muted">${esc(w.translation)}</span></div>`:''}<div class="toolbar">${dbId?btn(saved?'Manage saved word':'Save word','save-panel:'+id,'primary full'):''}</div>`);
+}
+function annotationEditor(id){const w=words[id];modal(`<h2>Edit Definition & Notes · ${esc(ch(w))}</h2><label>Original Definition (read-only)</label><div class="detaildefs readonly">${esc(w.originalEn||w.en)}</div><label for="my-definition">My Definition (optional)</label><textarea id="my-definition" class="full" maxlength="2000" rows="3">${esc(currentAnnotation?.custom_definition||'')}</textarea><label for="my-notes">My Notes (optional)</label><textarea id="my-notes" class="full" maxlength="10000" rows="5">${esc(currentAnnotation?.notes||'')}</textarea><div class="toolbar">${btn('Save Changes','save-annotation:'+id,'primary')}${btn('Cancel','close')}${currentAnnotation?.custom_definition?btn('Restore Original Definition','restore-annotation:'+id,'ghost'):''}${currentAnnotation?.notes?btn('Delete Notes','delete-annotation-notes:'+id,'danger ghost'):''}</div>`)}
+function updatePersonalization(entryId,record){const key=String(entryId);for(const list of [savedEntries,folderContents,reviewDashboard?.activeCards||[],reviewDashboard?.completedCards||[]])for(const entry of list){if(String(entry.id)===key){entry.display_definition=record?.custom_definition||((entry.definitions||[]).join('; '));entry.personal_notes=record?.notes||null;}}for(const item of state.history){const word=words[item.id];if(String(word?.dbId)===key){word.originalEn=word.originalEn||word.en;word.en=record?.custom_definition||word.originalEn;word.notes=record?.notes||null;}}}
 async function savePanel(id) {
   if(!signedInUsername) {
     pendingSave = id;
@@ -235,26 +251,48 @@ async function savePanel(id) {
   }
   const w=words[id],dbId=String(w.dbId);
   const saved=state.saved.has(dbId);
-  for(const folder of state.folders){
+  for(const folder of state.folders.filter(item=>!item.system&&!item.id.startsWith('hsk:'))){
     try {
       const contents=await getFolderContents(folder.id);
       folder.words=contents.entries.map(entry=>dictionaryIdToIndex.get(String(entry.id))).filter(index=>index!==undefined);
     } catch(error){folder.words=[];}
   }
-  modal(`<h2>${saved?'Manage':'Save'} ${esc(ch(w))}</h2><p class="muted">Select folders for this word.</p>${state.folders.map(f => `<label class="check"><input type="checkbox" name="savefolder" value="${f.id}" ${f.words.includes(id) ? 'checked':''}>${esc(f.name)}</label>`).join('')}<label>New folder (optional)</label><input id="newfolder" class="full" placeholder="Folder name"><label class="check"><input id="addreview" type="checkbox" ${state.review[id] ? 'checked':''}>Add to spaced review</label><p class="muted">Words without a folder appear in Unorganized.</p>${btn(saved?'Update':'Save word', 'save-word:' + id, 'primary full')}${saved ? btn('Unsave permanent word', 'unsave-confirm:'+dbId, 'danger ghost full'):''}`)
+  modal(`<h2>${saved?'Manage':'Save'} ${esc(ch(w))}</h2><p class="muted">Select folders for this word.</p>${state.folders.filter(f=>!f.system&&!f.id.startsWith('hsk:')).map(f => `<label class="check"><input type="checkbox" name="savefolder" value="${f.id}" ${f.words.includes(id) ? 'checked':''}>${esc(f.name)}</label>`).join('')}<label>New folder (optional)</label><input id="newfolder" class="full" placeholder="Folder name"><label class="check"><input id="addreview" type="checkbox" ${state.review[id] ? 'checked':''}>Add to spaced review</label><p class="muted">Words without a folder appear in Unorganized.</p>${btn(saved?'Update':'Save word', 'save-word:' + id, 'primary full')}${saved ? btn('Unsave permanent word', 'unsave-confirm:'+dbId, 'danger ghost full'):''}`)
 }
-function savedPage() {
+function savedPageLegacy() {
+  if(folder==='overview'){
+    const items=state.folders;
+    return heading('Saved Words')+(!signedInUsername?protectedPage():`<div class="toolbar">${btn(selecting?'Done selecting':'Select folders','select-folders')}${btn('＋ New folder','new-folder','primary')}</div><div class="grid compact-folders">${items.map(f=>`<div class="card folder-tile"><button class="folder-open" data-action="folder:${f.id}">${icon('folder')}<strong>${esc(f.name)}</strong><small>${Number(f.word_count||f.wordCount||0)} words</small></button>${selecting&&!f.id.startsWith('system:')&&!f.id.startsWith('hsk:')?`<button class="folder-select" data-action="select-one-folder:${f.id}" aria-label="Select ${esc(f.name)}">${selectedFolders.has(f.id)?'☑':'☐'}</button>`:''}<button class="folder-review" data-action="folder-review:${f.id}" aria-label="Add ${esc(f.name)} to Spaced Review" title="Add to Spaced Review">◷＋</button></div>`).join('')||'<div class="empty">No folders yet.</div>'}</div>${selecting?`<div class="toolbar">${btn('Add selected to review','bulk-review')}${btn('Quiz selected','bulk-quiz')}${btn('Delete selected folders','bulk-delete','danger')}</div>`:''}`);
+  }
+  if(folder!=='overview'){
+    const current=state.folders.find(item=>item.id===folder),title=current?.name||'Saved Words',entries=folder==='system:all'?savedEntries:folderContents;
+    const list=savedLoading?'<div class="empty">Loading saved words…</div>':entries.length?`<div class="card wordlist">${entries.map(entry=>{const index=dictionaryIdToIndex.get(String(entry.id));return `<div class="row"><button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc(entry.display_definition||(entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span></button>${!String(folder).startsWith('system:')&&!String(folder).startsWith('hsk:')?btn('Remove from folder','remove-from-folder:'+entry.id,'danger small'):''}</div>`}).join('')}</div>${folderContentsHasMore?btn('Load more words','load-folder-more','ghost full'):''}`:'<div class="card empty">This folder has no vocabulary yet.</div>';
+    return heading('Saved Words')+(!signedInUsername?protectedPage():`${btn('← Back to Folders','folder:overview','ghost small')}<div class="sectiontitle"><h2>${esc(title)} · ${current?.word_count??current?.wordCount??entries.length} words</h2></div><div class="toolbar">${btn('Quiz this folder','folder-quiz','small')}${btn('Add to Spaced Review','folder-review:'+folder,'small')}</div>${list}`);
+  }
   let title = folder === 'all' ? 'All saved words':folder === 'unorganized' ? 'Unorganized':state.folders.find(f => f.id === folder)?.name || 'All saved words';
   const allRows=savedEntries.map(entry=>{
     const index=dictionaryIdToIndex.get(String(entry.id));
     return index===undefined ? null : {entry,index};
   }).filter(Boolean);
-  const body=savedLoading ? `<div class="card empty">Loading saved words…</div>` : savedError ? `<div class="card empty">${esc(savedError)}</div>` : !allRows.length ? `<div class="card empty">${icon('saved')}<h2>No saved words yet</h2><p>Save a dictionary result to see it here.</p></div>` : `<div class="card wordlist">${allRows.map(({entry,index})=>`<button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>`).join('')}</div>`;
+  const body=savedLoading ? `<div class="card empty">Loading saved words…</div>` : savedError ? `<div class="card empty">${esc(savedError)}</div>` : !allRows.length ? `<div class="card empty">${icon('saved')}<h2>No saved words yet</h2><p>Save a dictionary result to see it here.</p></div>` : `<div class="card wordlist">${allRows.map(({entry,index})=>`<button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc(entry.display_definition||(entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>`).join('')}</div>`;
   const unorganizedRows=savedEntries.filter(entry=>!state.folders.some(f=>f.words.includes(dictionaryIdToIndex.get(String(entry.id)))));
   const unorganizedBody=!unorganizedRows.length?`<div class="card empty">No unorganized saved words.</div>`:`<div class="card wordlist">${unorganizedRows.map(entry=>{const index=dictionaryIdToIndex.get(String(entry.id));return `<button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>`}).join('')}</div>`;
   const folderBody=!folderContents.length?`<div class="card empty">This folder has no saved words.</div>`:`<div class="card wordlist">${folderContents.map(entry=>{let index=dictionaryIdToIndex.get(String(entry.id));return `<div class="row"><button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc((entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>${btn('Remove from folder','remove-from-folder:'+entry.id,'danger small')}</div>`}).join('')}</div>`;
   const viewBody=folder==='all'?body:folder==='unorganized'?unorganizedBody:folderBody;
   return heading('Saved Words') + (!signedInUsername ? protectedPage():`<div class="toolbar">${btn('All saved words · ' + savedEntries.length, 'folder:all', folder === 'all' ? 'primary':'')}${btn('Unorganized', 'folder:unorganized', folder === 'unorganized' ? 'primary':'')}<span style="flex:1"></span>${btn(selecting ? 'Done selecting':'Select folders', 'select-folders')}${btn('＋ New folder', 'new-folder')}</div><div class="grid">${state.folders.map(f => `<button class="card folder ${selectedFolders.has(f.id) ? 'primary':''}" data-action="folder:${f.id}">${icon('folder')} ${selecting ? (selectedFolders.has(f.id) ? '☑':'☐'):''}<strong>${esc(f.name)}</strong><small>${f.wordCount||0} words</small></button>`).join('')}</div>${selecting ? `<div class="toolbar"><span>${selectedFolders.size} selected</span>${btn('Add to review', 'bulk-review')}${btn('Quiz words', 'bulk-quiz')}${btn('Delete folders', 'bulk-delete', 'danger')}</div>`:''}<div class="sectiontitle space"><h2>${esc(title)} <span>· ${folder==='all'?savedEntries.length:folder==='unorganized'?unorganizedRows.length:folderContents.length} words</span></h2>${typeof folder==='string' && folder!=='all' && folder!=='unorganized'?`<div>${btn('Rename','rename-folder','small')}${btn('Delete','delete-folder','small danger')}</div>`:''}</div>${viewBody}`)
+}
+function savedPage(){
+  if(!signedInUsername)return heading('Saved Words')+protectedPage();
+  if(folder==='overview'){
+    return heading('Saved Words')+`<div class="toolbar">${btn(selecting?'Done selecting':'Select folders','select-folders')}${btn('＋ New folder','new-folder','primary')}</div><div class="grid compact-folders">${state.folders.map(f=>`<div class="card folder-tile"><button class="folder-open" data-action="folder:${f.id}">${icon('folder')}<strong>${esc(f.name)}</strong><small>${Number(f.word_count||f.wordCount||0)} words</small></button>${selecting&&!f.id.startsWith('system:')&&!f.id.startsWith('hsk:')?`<button class="folder-select" data-action="select-one-folder:${f.id}" aria-label="Select ${esc(f.name)}">${selectedFolders.has(f.id)?'☑':'☐'}</button>`:''}<button class="folder-review" data-action="folder-review:${f.id}" aria-label="Add ${esc(f.name)} to Spaced Review" title="Add to Spaced Review">◷＋</button></div>`).join('')||'<div class="empty">No folders yet.</div>'}</div>${selecting?`<div class="toolbar">${btn('Add selected to review','bulk-review')}${btn('Quiz selected','bulk-quiz')}${btn('Delete selected folders','bulk-delete','danger')}</div>`:''}`;
+  }
+  const current=state.folders.find(item=>item.id===folder),title=folderContentsName||current?.name||'Saved Words',all=folder==='system:all',entries=all?savedEntries:folderContents,total=all?savedEntries.length:Number(current?.word_count??current?.wordCount??entries.length);
+  let list;
+  if(folderContentsLoading||all&&savedLoading)list='<div class="card empty" role="status">Loading folder vocabulary…</div>';
+  else if(folderContentsError||all&&savedError)list=`<div class="card empty" role="alert"><p>${esc(folderContentsError||savedError)}</p>${btn('Retry loading folder','retry-folder','primary')}</div>`;
+  else if(!entries.length)list='<div class="card empty">This folder has no vocabulary yet.</div>';
+  else list=`<div class="card wordlist">${entries.map(entry=>{const index=dictionaryIdToIndex.get(String(entry.id));return `<div class="row"><button class="wordrow" data-word="${index}" data-origin="Saved"><span class="han">${esc(displayChinese(entry))}</span><span class="wordtext"><div class="pinyin">${esc(entry.pinyin)}</div><div class="meaning">${esc(entry.display_definition||(entry.definitions||[]).join('; '))}</div></span><span class="hsk">${entry.hsk_level?'HSK '+entry.hsk_level:''}</span><span class="arrow">›</span></button>${!String(folder).startsWith('system:')&&!String(folder).startsWith('hsk:')?btn('Remove from folder','remove-from-folder:'+entry.id,'danger small'):''}</div>`}).join('')}</div>`;
+  return heading('Saved Words')+`${btn('← Back to Folders','folder:overview','ghost small')}<div class="sectiontitle"><h2>${esc(title)} · ${total} words</h2><span>${entries.length} loaded</span></div><div class="toolbar">${btn('Quiz this folder','folder-quiz','small')}${btn('Add to Spaced Review','folder-review:'+folder,'small')}</div>${list}${folderContentsHasMore?btn('Load more words','load-folder-more','ghost full'):''}`;
 }
 function liveReviewPage() {
   if(!signedInUsername)return heading('Spaced Review')+protectedPage();
@@ -266,21 +304,24 @@ function layoutSelect(id) {
   const selected=id.includes('review')?preferences.defaultReviewLayout:preferences.defaultQuizLayout;
   return `<select id="${id}" class="full">${layouts.map((l, i) => `<option value="${i}" ${i===selected?'selected':''}>${l[0]} → ${l[2].map(x => ({ch:'Chinese', py:'Pinyin', en:'English'}[x])).join(' + ')}</option>`).join('')}</select>`
 }
-function quizSetup() {
+function quizSetupLegacy() {
   return heading('Quiz') + `<div class="card wide">${paused && signedInUsername ? `<div class="notice row spread">You have an unfinished quiz. ${btn('Resume', 'resume', 'small primary')}${btn('Discard', 'discard-quiz', 'small danger')}</div>`:''}<div class="form-grid"><div><label for="quiz-source">Choose your vocabulary</label><select id="quiz-source" class="full"><option value="random">Random HSK words</option><option value="folders" ${signedInUsername ? '':'disabled'}>Selected saved folders</option></select><div id="source-options"><label>HSK levels</label><div class="chips">${[1, 2, 3, 4, 5, 6].map(n => `<label class="check"><input type="checkbox" name="hsk" value="${n}" ${n < 4 ? 'checked':''}>${n}</label>`).join('')}</div></div><p id="quiz-available" class="muted" role="status">Counting available words…</p><label for="quiz-length">Number of words</label><select id="quiz-length" class="full">${[10, 20, 30, 50, 'All', 'Custom'].map(n => `<option>${n}</option>`).join('')}</select><input id="custom-length" class="full space" type="number" min="1" step="1" placeholder="Custom word count" hidden></div><div><label for="quiz-layout">Flashcard layout</label>${layoutSelect('quiz-layout')}<label for="quiz-script">Character display</label><select id="quiz-script" class="full"><option value="default">Use my preference</option><option value="simplified">Simplified 简体</option><option value="traditional">Traditional 繁體</option></select><div class="notice">Reveal answers optionally, then grade Wrong, Right, or Easy. Quiz grades never change spaced review levels.</div></div></div><div class="toolbar">${btn('Start quiz ' + icon('arrow'), 'start-quiz', 'primary')}<span class="muted">${signedInUsername ? 'Unfinished quizzes can be resumed.':'Guest quizzes are temporary. Refreshing discards progress.'}</span></div><small class="muted">If fewer words are available, the quiz uses all matching words.</small></div>`
 }
+function quizSetup(){return heading('Quiz','Select one or more folders to begin.')+`<div class="card wide quiz-setup">${paused&&signedInUsername?`<div class="notice row spread">You have an unfinished quiz. ${btn('Resume','resume','small primary')}${btn('Discard','discard-quiz','small danger')}</div>`:''}<div class="toolbar">${btn('Clear selection','clear-quiz-sources','ghost small')}<strong id="quiz-available">Select a folder to begin.</strong></div><div class="quiz-folder-grid">${state.folders.map(f=>`<label class="quiz-folder-option"><input type="checkbox" name="quizfolder" value="${esc(f.id)}"><span>${esc(f.name)}</span></label>`).join('')}</div>${!signedInUsername?'<p class="muted">Sign in to unlock your personal folders.</p>':''}<div class="form-grid"><div><label for="quiz-length">Number of words</label><select id="quiz-length" class="full">${[10,20,30,50,'All','Custom'].map(n=>`<option>${n}</option>`).join('')}</select><input id="custom-length" class="full space" type="number" min="1" step="1" placeholder="Custom word count" hidden></div><div><label for="quiz-layout">Flashcard layout</label>${layoutSelect('quiz-layout')}<label for="quiz-script">Character display</label><select id="quiz-script" class="full"><option value="default">Use my preference</option><option value="simplified">Simplified</option><option value="traditional">Traditional</option></select></div></div><div class="toolbar">${btn('Start quiz','start-quiz','primary')}</div></div>`}
 function quizView() {
   if(quiz.done)return resultsView();
   let w = words[quiz.ids[quiz.index]],
     layout = layouts[quiz.layout],
     character = displayChinese(w,quiz.script==='default'?preferences.characterScript:quiz.script);
-  const field = f => `<div class="${{ch:'han', py:'pinyin', en:'meaning'}[f]}">${esc(f === 'ch' ? character:w[f])}</div>`;
+  const field = f => `<div class="${{ch:'han', py:'pinyin', en:'meaning'}[f]}">${esc(f === 'ch' ? character:w[f])}${f==='en'&&quiz.revealed.includes('en')&&w.notes?`<section class="personal-notes"><strong>My notes</strong><div>${esc(w.notes)}</div></section>`:''}</div>`;
   return heading(quiz.practice ? 'Practice':quiz.review ? 'Spaced Review':'Quiz', 'You can grade without revealing the answer.') + `<div class="flash"><div class="row spread"><span>Card ${quiz.index + 1} of ${quiz.ids.length}</span>${btn(signedInUsername && !quiz.review ? 'Pause quiz':'Exit session', 'exit-quiz', 'small ghost')}</div><div class="progress"><div style="width:${quiz.index/quiz.ids.length*100}%"></div></div><div class="card flashcard">${layout[1].map(field).join('')}<div style="width:65%;border-top:1px solid var(--line);margin:12px"></div>${layout[2].map(f => quiz.revealed.includes(f) ? field(f):btn('Reveal ' + ({ch:'Chinese', py:'pinyin', en:'meaning'}[f]), 'reveal:' + f, 'full')).join('')}</div><div class="grades">${btn('↺ Wrong', 'grade:Wrong', 'danger')}${btn('✓ Right', 'grade:Right')}${btn('✧ Easy', 'grade:Easy', 'primary')}</div><p class="muted">${quiz.review && !quiz.practice ? 'Wrong: reset · Right: repeat · Easy: advance':'Scheduled progress stays unchanged.'}</p></div>`
 }
-function resultsView() {
+function resultsViewLegacy() {
   const counts = g => quiz.results.filter(r => r.grade === g).length;
   return heading(quiz.practice?'Practice Results':quiz.review ? 'Review Results':'Quiz Results') + `<div class="card"><div class="row spread"><div><span class="eyebrow">ACCURACY · ${quiz.results.length} QUESTIONS</span><div class="study-count">${Math.round((counts('Right') + counts('Easy'))/quiz.results.length*100)}%</div></div><div class="stats">${['Wrong', 'Right', 'Easy'].map(g => `<div><strong>${counts(g)}</strong><small>${g}</small></div>`).join('')}</div></div><div class="toolbar">${btn('Quiz again', 'again', 'primary')}${btn('Quiz missed', 'missed')}${btn('Save all', 'save-results:all')}<button data-action="save-results:missed" ${counts('Wrong')?'':'disabled'}>Save missed</button>${btn('Done', 'done')}</div><div class="notice">${quiz.practice?'Practice grades did not change review scheduling.':quiz.review?'Each review grade was saved immediately.':'Quiz results do not change your spaced review schedule.'} Completed quiz reports are not retained after you leave.</div>${quiz.results.map(r => `<div class="row">${row(words[r.id])}<span class="resultgrade">${r.grade}</span></div>`).join('')}</div>`
 }
+function resultsViewCurrent(){const counts=g=>quiz.results.filter(r=>r.grade===g).length;const all=[...new Set(quiz.ids.map(id=>words[id]?.dbId).filter(Boolean))],missed=[...new Set(quiz.results.filter(r=>r.grade==='Wrong').map(r=>words[r.id]?.dbId).filter(Boolean))];return heading(quiz.practice?'Practice Results':quiz.review?'Review Results':'Quiz Results')+`<div class="card"><div class="row spread"><div><span class="eyebrow">ACCURACY · ${quiz.results.length} QUESTIONS</span><div class="study-count">${Math.round((counts('Right')+counts('Easy'))/Math.max(1,quiz.results.length)*100)}%</div></div><div class="stats">${['Wrong','Right','Easy'].map(g=>`<div><strong>${counts(g)}</strong><small>${g}</small></div>`).join('')}</div></div><div class="toolbar result-actions">${btn('Quiz again','again','primary')}${btn('Quiz missed','missed')}${btn('Save all','save-results:all')}${btn('Save missed','save-results:missed')}${btn('Add all to Spaced Review','review-results:all')}<button data-action="review-results:missed" ${missed.length?'':'disabled'}>Add missed to Spaced Review</button>${btn('Done','done')}</div><div class="notice">Quiz grades do not change your spaced review schedule.</div>${quiz.results.map(r=>`<div class="row">${row(words[r.id])}<span class="resultgrade">${r.grade}</span></div>`).join('')}</div>`}
+function resultsView(){return resultsViewCurrent();}
 function scanPage() {
   return heading('Scan') + `<div class="wide"><div class="scanbox">${imageURL ? `<img class="scanpreview" src="${imageURL}" alt="Selected image preview">`:icon('scan')}<p class="muted">Upload an image or take a photo.</p><div class="toolbar" style="justify-content:center">${btn('Choose image', 'upload', 'primary')}${btn('Take photo', 'camera')}</div><input type="file" id="upload" accept="image/*" hidden><input type="file" id="camera" accept="image/*" capture="environment" hidden></div><div class="notice">Image preview is available. OCR will be connected in a backend slice. For now, try the sample passage or type your own Chinese below.</div><div class="sectiontitle"><h2>Recognized text</h2>${btn('Use sample passage', 'sample-scan', 'small')}</div><textarea id="scan-text" class="full" placeholder="Paste or correct Chinese text here…">${esc(scanText)}</textarea><div class="toolbar">${btn('Look up words', 'segment', 'primary')}${btn('Clear', 'clear-scan', 'ghost')}</div><div id="scan-result">${scanText ? `<div class="card">${tokens(scanText, 'Scan')}</div>`:''}</div></div>`
 }
@@ -289,7 +330,7 @@ function historyPage() {
 }
 function historyList() {
   let entries = state.history.filter(x => (historyOrigin === 'All' || x.origin === historyOrigin) && normalize(words[x.id].ch + words[x.id].py + words[x.id].en).includes(normalize(historyQuery)));
-  return `<div class="card wordlist">${entries.map(x => `<div class="row">${row(words[x.id], x.origin)}${btn('×', 'delete-history:' + x.id, 'ghost small')}</div>`).join('') || '<div class="empty">No history yet. Only opened words appear here.</div>'}</div>`
+ return `<div class="card wordlist">${entries.map(x => `<div class="row">${row(words[x.id], x.origin)}${x.query?`<small class="muted">${esc(x.query)}</small>`:''}${btn('×', 'delete-history:' + (x.historyId||x.id), 'ghost small')}</div>`).join('') || '<div class="empty">No history yet. Only opened words appear here.</div>'}</div>`
 }
 function settingsPage() {
   return heading('Settings & Account') + `<div class="wide card"><h2>Language & display</h2><label for="script">Chinese characters</label><select id="script" class="full"><option value="simplified" ${preferences.characterScript==='simplified' ? 'selected':''}>Simplified 简体中文</option><option value="traditional" ${preferences.characterScript==='traditional' ? 'selected':''}>Traditional 繁體中文</option></select><p class="muted">Character display does not change saved words or progress. ${signedInUsername?'Changes save automatically.':'Guest preferences last for this visit.'}</p>
@@ -335,8 +376,8 @@ function cacheQuizEntries(entries) {
       index=words.length;
       dictionaryIdToIndex.set(id,index);
       words.push({id:index,dbId:id,ch:entry.simplified,tr:entry.traditional,py:entry.pinyin,
-        en:entry.definitions.join('; '),hsk:entry.hsk_level,ex:'',translation:''});
-    }
+        en:entry.display_definition||(entry.definitions||[]).join('; '),originalEn:(entry.definitions||[]).join('; '),notes:entry.personal_notes||null,hsk:entry.hsk_level,ex:'',translation:''});
+    }else{words[index].en=entry.display_definition||(entry.definitions||[]).join('; ');words[index].originalEn=(entry.definitions||[]).join('; ');words[index].notes=entry.personal_notes||null;}
     return index;
   });
 }
@@ -367,21 +408,21 @@ async function beginRealQuiz(indices,source,layout,script) {
   quiz=next;paused=null;close();render();
 }
 function quizSource() {
-  if($('#quiz-source').value==='folders')
-    return {type:'folders',folderIds:[...document.querySelectorAll('[name=quizfolder]:checked')].map(x=>x.value)};
-  return {type:'hsk',levels:[...document.querySelectorAll('[name=hsk]:checked')].map(x=>Number(x.value))};
+  return {type:'folders',folderIds:[...document.querySelectorAll('[name=quizfolder]:checked')].map(x=>x.value)};
 }
 async function updateQuizCount() {
   const target=$('#quiz-available');
   if(!target) return;
   const source=quizSource(),ticket=++quizCountRequest;
-  if(!(source.levels || source.folderIds).length){target.textContent='Select at least one source.';return;}
+  const start=$('[data-action="start-quiz"]');
+  if(!(source.levels || source.folderIds).length){target.textContent='Select a folder to begin.';if(start)start.disabled=true;return;}
+  if(start)start.disabled=true;
   target.textContent='Counting available words…';
   try {
     const result=await countQuiz(source);
-    if(ticket===quizCountRequest && target.isConnected) target.textContent=`${result.available} unique words available.`;
+    if(ticket===quizCountRequest && target.isConnected){target.textContent=`${result.available} unique words available.`;if(start)start.disabled=!result.available;}
   } catch(error) {
-    if(ticket===quizCountRequest && target.isConnected) target.textContent=error.message;
+    if(ticket===quizCountRequest && target.isConnected){target.textContent=error.message;if(start)start.disabled=true;}
   }
 }
 async function prepareQuiz(options) {
@@ -468,26 +509,28 @@ async function loadSavedWords() {
         index=words.length;
         dictionaryIdToIndex.set(String(entry.id),index);
         words.push({id:index,dbId:String(entry.id),ch:entry.simplified,tr:entry.traditional,
-          py:entry.pinyin,en:(entry.definitions||[]).join('; '),hsk:entry.hsk_level,ex:'',translation:''});
+          py:entry.pinyin,en:entry.display_definition||(entry.definitions||[]).join('; '),originalEn:(entry.definitions||[]).join('; '),notes:entry.personal_notes||null,hsk:entry.hsk_level,ex:'',translation:''});
       }
     }
   } catch(error){if(epoch===preferenceEpoch)savedError=error.message || 'Could not load saved words.';}
   finally {if(epoch===preferenceEpoch){savedLoading=false;render();}}
 }
 async function loadFolders() {
-  if(!signedInUsername){state.folders=[];return;}
   const epoch=preferenceEpoch;
   try {
     const folders=await listFolders();
     if(epoch!==preferenceEpoch)return;
-    state.folders=folders.map(folder=>({id:folder.folderId,name:folder.name,wordCount:folder.word_count,words:[]}));
+    state.folders=folders.map(folder=>({id:folder.folderId,name:folder.name,wordCount:folder.word_count,words:[],system:!!folder.system}));
     for(const folder of state.folders){
+      if(folder.id.startsWith('hsk:')||folder.id.startsWith('system:'))continue;
       const contents=await getFolderContents(folder.id);
       if(epoch!==preferenceEpoch)return;
       folder.words=contents.entries.map(entry=>dictionaryIdToIndex.get(String(entry.id))).filter(index=>index!==undefined);
     }
   } catch(error){if(epoch===preferenceEpoch)toast(error.message||'Could not load folders.');}
 }
+async function loadCompleteHskFolder(id){let entries=[],offset=0,hasMore=true,metadata={folderId:id,name:'',offset:0};while(hasMore){const page=await getFolderContents(id,{limit:500,offset});if(page.folderId)metadata.folderId=page.folderId;if(page.name)metadata.name=page.name;metadata.offset=Number(page.offset||0);const pageEntries=Array.isArray(page.entries)?page.entries:[];cacheQuizEntries(pageEntries);entries.push(...pageEntries);offset=metadata.offset+pageEntries.length;hasMore=!!page.hasMore;if(!pageEntries.length)break;}return {...metadata,entries,hasMore:false};}
+async function loadSearchHistory(epoch=preferenceEpoch){if(!signedInUsername){state.history=[];return;}const ticket=++historyRequest;const entries=await getSearchHistory();if(ticket!==historyRequest||epoch!==preferenceEpoch||!signedInUsername)return;state.history=entries.filter(item=>item.entry_id&&item.simplified).map(item=>{let index=dictionaryIdToIndex.get(String(item.entry_id));if(index===undefined){index=words.length;dictionaryIdToIndex.set(String(item.entry_id),index);words.push({id:index,dbId:String(item.entry_id),ch:item.simplified,tr:item.traditional,py:item.pinyin,en:item.custom_definition||(item.definitions||[]).join('; '),originalEn:(item.definitions||[]).join('; '),notes:item.notes||null,hsk:null});}else{words[index].en=item.custom_definition||words[index].en;words[index].notes=item.notes||null;}return {id:index,origin:item.search_mode==='Scan'?'Scan':item.search_mode==='English'?'English':item.search_mode==='Pinyin'?'Pinyin':'Chinese',historyId:item.history_id,query:item.query};});}
 async function applyAccountSession(session) {
   const guestSave=pendingGuestResultSave;
   const epoch=++preferenceEpoch;
@@ -496,7 +539,7 @@ async function applyAccountSession(session) {
   accountRecoveryEmail=session.recoveryEmail || '';
   accountRecoveryEmailVerified=!!session.recoveryEmailVerified;
   paused=null;
-  quiz=guestSave?.quiz || null;
+  quiz=guestSave?.quiz || (quiz?.done?quiz:null);
   pendingSave=null;
   state=freshState();
   reviewDashboard=null;
@@ -516,9 +559,9 @@ async function applyAccountSession(session) {
   }
   try {
     const legacy=await getAccountState();
-    if(epoch!==preferenceEpoch)return;
-    legacyHistoryAvailable=legacy.historyAvailable===true;
-    state.history=(legacy.history||[]).filter(item=>words[item.id]);
+      if(epoch!==preferenceEpoch)return;
+      legacyHistoryAvailable=false;
+      state.history=[];
   } catch(error) {
     if(epoch!==preferenceEpoch)return;
     toast(error.message||'Could not restore search history.');
@@ -527,6 +570,7 @@ async function applyAccountSession(session) {
   if(epoch!==preferenceEpoch)return;
   await loadFolders();
   if(epoch!==preferenceEpoch)return;
+  try{await loadSearchHistory(epoch);}catch(error){if(epoch===preferenceEpoch)toast(error.message||'Could not restore search history.');}
   try{await refreshReviewState();}catch(error){toast(error.message||'Could not load spaced review.');}
   if(epoch!==preferenceEpoch)return;
   quizDraftKnown=false;
@@ -548,7 +592,7 @@ async function refreshReviewState(){
   state.review={};state.completed=[];
   for(const entry of [...(reviewDashboard.activeCards||[]),...(reviewDashboard.completedCards||[])]){
     const id=String(entry.id);let index=dictionaryIdToIndex.get(id);
-    if(index===undefined){index=words.length;dictionaryIdToIndex.set(id,index);words.push({id:index,dbId:id,ch:entry.simplified,tr:entry.traditional,py:entry.pinyin,en:(entry.definitions||[]).join('; '),hsk:entry.hsk_level,ex:'',translation:''});}
+    if(index===undefined){index=words.length;dictionaryIdToIndex.set(id,index);words.push({id:index,dbId:id,ch:entry.simplified,tr:entry.traditional,py:entry.pinyin,en:entry.display_definition||(entry.definitions||[]).join('; '),originalEn:(entry.definitions||[]).join('; '),notes:entry.personal_notes||null,hsk:entry.hsk_level,ex:'',translation:''});}
     if(entry.completed_at)state.completed.push(index);else state.review[index]={level:Number(entry.level)-1,due:entry.due_date||entry.due_session||0,version:entry.version,dbId:id};
   }
 }
@@ -630,6 +674,7 @@ function bindInputs() {
     $('#source-options').innerHTML = e.target.value === 'folders' ? `<label>Choose one or more folders</label>${state.folders.map(f => `<label class="check"><input type="checkbox" name="quizfolder" value="${f.id}">${esc(f.name)}</label>`).join('')}`:`<label>HSK levels</label><div class="chips">${[1, 2, 3, 4, 5, 6].map(n => `<label class="check"><input type="checkbox" name="hsk" value="${n}" checked>${n}</label>`).join('')}</div>`;
     updateQuizCount();
   };
+  document.querySelectorAll('[name=quizfolder]').forEach(input=>input.onchange=updateQuizCount);
   if($('#source-options')) {
     $('#source-options').onchange=updateQuizCount;
     updateQuizCount();
@@ -676,6 +721,7 @@ async function showResultSaveModal(kind) {
     modal(`<h2>Save Quiz Words</h2><p class="danger" role="alert">${esc(error.message||'Could not load folders.')}</p>${btn('Close','close')}`);
     return;
   }
+  folders=folders.filter(folder=>!folder.system&&!String(folder.folderId).startsWith('system:')&&!String(folder.folderId).startsWith('hsk:'));
   if(epoch!==preferenceEpoch || !loadingDialog.isConnected)return;
   folders.sort((a,b)=>a.name.localeCompare(b.name));
   modal(`<h2>Save Quiz Words</h2><p class="muted">Save ${ids.length} ${ids.length===1?'word':'words'} to a folder.</p>
@@ -705,6 +751,7 @@ function clearAccountData() {
   preferenceError='';
   clearTimeout(historySaveTimer);
   legacyHistoryAvailable=false;
+  historyRequest++;annotationCache.clear();currentAnnotation=null;
   applyPreferences(defaultPreferences());
   savedPreferences=defaultPreferences();
   preferenceRevision={};
@@ -713,7 +760,7 @@ function clearAccountData() {
   accountRecoveryEmailVerified=false;
   state=freshState();
   savedEntries=[];savedLoading=false;savedError='';
-  folder='all';folderContents=[];selectedFolders.clear();selecting=false;
+  folder='overview';folderContents=[];selectedFolders.clear();selecting=false;
   reviewDashboard=null;pendingReviewSettings=null;
   schedule='days';intervals=[1,2,3,5,7,10];sessionNumber=0;activeLayout=0;
   paused=null;quiz=null;pendingQuizStart=null;quizDraftKnown=false;pendingSave=null;
@@ -726,7 +773,7 @@ window.addEventListener('kan:session-expired',()=>{
   render();
 });
 async function action(a) {
-  const [key, v] = a.split(':');
+  const separator=a.indexOf(':'),key=separator<0?a:a.slice(0,separator),v=separator<0?'':a.slice(separator+1);
   switch(key) {
     case 'signout':
       try { await logoutAccount(); } catch (error) { return toast(error.message || 'Sign-out failed. Please try again.'); }
@@ -766,6 +813,17 @@ async function action(a) {
         openWord(prev.id, prev.origin, true)
       }
       break;
+    case'edit-annotation':
+      if(!signedInUsername)return guestGate();
+      try{const w=words[+v],rows=await getAnnotations([w.dbId]);currentAnnotation=rows[0]||null;annotationEditor(+v);}catch(error){toast(error.message||'Could not load annotations.');}break;
+    case'save-annotation':
+      if(annotationBusy)return;annotationBusy=true;$('#modal [data-action^="save-annotation:"]')?.setAttribute('disabled','');
+      try{const w=words[+v];currentAnnotation=await saveAnnotation(w.dbId,$('#my-definition')?.value,$('#my-notes')?.value);updatePersonalization(w.dbId,currentAnnotation);w.notes=currentAnnotation.notes||null;if(currentAnnotation.custom_definition){w.originalEn=w.originalEn||w.en;w.en=currentAnnotation.custom_definition;}else if(w.originalEn)w.en=w.originalEn;close();openWord(+v,detailStack.at(-1)?.origin||'Chinese',true);toast('Personal definition and notes saved.');}catch(error){toast(error.message||'Could not save annotation.');}finally{annotationBusy=false;}break;
+    case'restore-annotation':
+      if(annotationBusy)return;annotationBusy=true;$('#modal [data-action^="restore-annotation:"]')?.setAttribute('disabled','');
+      try{const w=words[+v],key=String(w.dbId);currentAnnotation=await restoreDefinition(key);updatePersonalization(key,currentAnnotation);const source=[...savedEntries,...folderContents,...(reviewDashboard?.activeCards||[]),...(reviewDashboard?.completedCards||[])].find(entry=>String(entry.id)===key);w.originalEn=w.originalEn||(source?.original_definitions||source?.definitions||[]).join('; ');w.notes=currentAnnotation.notes||null;if(w.originalEn)w.en=w.originalEn;close();openWord(+v,detailStack.at(-1)?.origin||'Chinese',true);toast('Original definition restored.');}catch(error){toast(error.message||'Could not restore definition.');}finally{annotationBusy=false;}break;
+    case'delete-annotation-notes':
+      try{const w=words[+v];currentAnnotation=await saveAnnotation(w.dbId,currentAnnotation?.custom_definition,null);updatePersonalization(w.dbId,currentAnnotation);w.notes=null;close();openWord(+v,detailStack.at(-1)?.origin||'Chinese',true);toast('Personal notes deleted.');}catch(error){toast(error.message||'Could not delete notes.');}break;
     case'save-panel':
       await savePanel(+v);
       break;
@@ -824,13 +882,37 @@ async function action(a) {
           selectedFolders.has(id) ? selectedFolders.delete(id):selectedFolders.add(id)
         }else {
           folder=id;
+          folderContents=[];folderContentsError='';folderContentsLoading=false;folderContentsHasMore=false;folderContentsOffset=0;folderContentsName='';
           if(state.folders.some(f=>f.id===id)){
-            try{const contents=await getFolderContents(id);folderContents=contents.entries}catch(error){savedError=error.message||'Could not load folder.'}
+            if(id!=='system:all'){folderContentsLoading=true;render();}
+            try{if(id==='system:all'){folderContents=savedEntries;folderContentsHasMore=false;folderContentsOffset=savedEntries.length;folderContentsName=state.folders.find(item=>item.id===id)?.name||'All Saved Words';}else{const contents=id.startsWith('hsk:')?await loadCompleteHskFolder(id):await getFolderContents(id);if(contents.folderId)folder=contents.folderId;folderContentsName=contents.name||state.folders.find(item=>item.id===folder)?.name||'';folderContents=Array.isArray(contents.entries)?contents.entries:[];cacheQuizEntries(folderContents);folderContentsHasMore=!!contents.hasMore;folderContentsOffset=Number(contents.offset||0)+folderContents.length;}}catch(error){folderContentsError=error.message||'Could not load folder.'}finally{folderContentsLoading=false;}
           }
         }
         render();
         break
       }
+    case'load-folder-more':
+      folderContentsLoading=true;folderContentsError='';render();try{const result=await getFolderContents(folder,{limit:500,offset:folderContentsOffset});const entries=Array.isArray(result.entries)?result.entries:[];if(result.folderId)folder=result.folderId;folderContentsName=result.name||folderContentsName;cacheQuizEntries(entries);folderContents.push(...entries);folderContentsOffset=Number(result.offset||folderContentsOffset)+entries.length;folderContentsHasMore=!!result.hasMore;}catch(error){folderContentsError=error.message||'Could not load more words.';}finally{folderContentsLoading=false;render();}break;
+    case'retry-folder':
+      await action('folder:'+folder);break;
+    case'select-one-folder':
+      selectedFolders.has(v)?selectedFolders.delete(v):selectedFolders.add(v);render();break;
+    case'folder-review':
+      if(!signedInUsername)return guestGate();
+      if(reviewActionBusy)return;
+      pendingReviewSource=[v];
+      try{const summary=await previewReviewSources(pendingReviewSource);const name=state.folders.find(item=>item.id===v)?.name||'folder';modal(`<h2>Add ${esc(name)} to Spaced Review?</h2><p>${summary.total} vocabulary words</p><p class="muted">${summary.new} new · ${summary.active} already active · ${summary.completed} completed</p><label class="check"><input id="restart-completed" type="checkbox"> Restart completed words at Level 1</label><div class="toolbar">${btn('Cancel','close')}${btn(`Add ${summary.new} Words`,'confirm-source-review','primary')}</div>`);}catch(error){toast(error.message||'Could not preview enrollment.');}break;
+    case'clear-quiz-sources':
+      document.querySelectorAll('[name=quizfolder]').forEach(input=>input.checked=false);updateQuizCount();break;
+    case'confirm-source-review':
+      if(reviewActionBusy||!pendingReviewSource?.length)return;reviewActionBusy=true;
+      try{const result=await enrollReviewSources(pendingReviewSource,$('#restart-completed')?.checked===true);await refreshReviewState();close();render();toast(`${result.added} words added. ${result.active} were already active. ${result.completed} completed words were left unchanged.`);}catch(error){toast(error.message||'Could not enroll words.');}finally{reviewActionBusy=false;pendingReviewSource=null;}break;
+    case'review-results':
+      if(!signedInUsername)return guestGate();
+      {const ids=[...new Set((v==='all'?quiz.ids:quiz.results.filter(result=>result.grade==='Wrong').map(result=>result.id)).map(index=>words[index]?.dbId).filter(Boolean))];if(!ids.length)return toast('There are no missed words to add.');const active=new Set((reviewDashboard?.activeCards||[]).map(card=>String(card.id))),completed=new Set((reviewDashboard?.completedCards||[]).map(card=>String(card.id))),newCount=ids.filter(id=>!active.has(String(id))&&!completed.has(String(id))).length,activeCount=ids.filter(id=>active.has(String(id))).length,completedCount=ids.filter(id=>completed.has(String(id))).length;pendingReviewSource=ids;modal(`<h2>Add to Spaced Review</h2><p>${ids.length} words selected</p><p class="muted">${newCount} new · ${activeCount} already active · ${completedCount} previously completed</p><label class="check"><input id="restart-completed" type="checkbox"> Restart completed words at Level 1</label><div class="toolbar">${btn('Cancel','close')}${btn('Add Words','confirm-quiz-review','primary')}</div>`);}
+      break;
+    case'confirm-quiz-review':
+      if(reviewActionBusy||!pendingReviewSource?.length)return;reviewActionBusy=true;try{const result=await enrollReviewWords(pendingReviewSource,$('#restart-completed')?.checked===true);await refreshReviewState();close();render();toast(`${result.added} words added. ${result.active||0} were already active. ${result.completed||0} completed words were left unchanged.`);}catch(error){toast(error.message||'Could not add quiz words.');}finally{reviewActionBusy=false;pendingReviewSource=null;}break;
     case'select-folders':
       selecting = !selecting;
       selectedFolders.clear();
@@ -862,7 +944,7 @@ async function action(a) {
     case'confirm-folders':
       try{
         await deleteFolders([...selectedFolders]);
-        selectedFolders.clear();folder='all';folderContents=[];await loadFolders();close();render();
+        selectedFolders.clear();folder='overview';folderContents=[];await loadFolders();close();render();
       }catch(error){toast(error.message||'Could not delete folders.');}
       break;
     case'bulk-review':
@@ -1072,16 +1154,14 @@ async function action(a) {
       render();
       break;
     case'delete-history':
-      state.history = state.history.filter(x => x.id !== + v);
-      persistHistory();
+      try{await deleteSearchHistoryItem(v);state.history=state.history.filter(x=>x.historyId!==v);}catch(error){toast(error.message||'Could not remove history item.');}
       render();
       break;
     case'clear-history':
       confirmBox('Clear your history?', 'Your saved words and review progress will remain.', 'confirm-history');
       break;
     case'confirm-history':
-      state.history = [];
-      persistHistory();
+      historyRequest++;try{await clearSearchHistory();state.history=[];}catch(error){toast(error.message||'Could not clear search history.');}
       close();
       render();
       break;
@@ -1215,7 +1295,7 @@ try { localStorage.removeItem('kan_auth_session_v1'); } catch {}
 restoreAccount()
   .then(async session => {
     if (session?.username) await applyAccountSession(session);
-    else {savedEntries=[];state.saved=new Set();}
+    else {savedEntries=[];state.saved=new Set();await loadFolders();}
     authRestoring=false;
     render();
   })

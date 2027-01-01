@@ -99,8 +99,8 @@ test('Postgres schema, dictionary and authentication routes',async()=>{
     assert.equal((await savedPost('/api/saved/remove',{entryId:'9007199254740999'},otherCookie)).status,200);
     assert.equal((await savedPost('/api/folders/create',{name:'Study A'},cookie)).status,201);
     let folderList=await (await get('/api/folders',cookie)).json();
-    assert.equal(folderList.length,1);
-    const folderA=folderList[0].folderId;
+    assert.equal(folderList.length,9);
+    const folderA=folderList.find(folder=>folder.name==='Study A').folderId;
     assert.equal((await savedPost('/api/folders/create',{name:'Study B'},cookie)).status,201);
     folderList=await (await get('/api/folders',cookie)).json();
     const folderB=folderList.find(f=>f.name==='Study B').folderId;

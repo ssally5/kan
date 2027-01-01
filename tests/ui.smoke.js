@@ -31,8 +31,10 @@ test('Built React UI, dictionary and temporary study interactions',async()=>{
       if(options?.method==='PUT')historyWrites++;
       data={review:{},completed:[],history:[],historyAvailable:true,preferences:null};
     }
+    if(url==='/api/history'&&options?.method==='POST')historyWrites++;
+    if(url==='/api/history')data=[];
     if(url.startsWith('/api/saved?')) data={entries:[]};
-    if(url==='/api/folders') data=folders;
+    if(url==='/api/folders') data=[...folders,...Array.from({length:8},(_,i)=>({folderId:i<2?`system:${i?'unorganized':'all'}`:`hsk:${i-1}`,name:i===0?'All Saved Words':i===1?'Unorganized':`HSK ${i-1}`,word_count:1,system:true}))];
     if(url==='/api/folders/create') {
       data={folderId:'00000000-0000-4000-8000-000000000001',name:JSON.parse(options.body).name,word_count:0};
       folders.push(data);
@@ -55,6 +57,7 @@ test('Built React UI, dictionary and temporary study interactions',async()=>{
   try {
     w.eval(source);
     await wait(()=>q('#search'));
+    assert.equal(q('.hint'),null);
     fill('#search','学习');
     await wait(()=>q('#results .wordrow'));
     const originalSearchCalls=searchCalls;
@@ -102,7 +105,9 @@ test('Built React UI, dictionary and temporary study interactions',async()=>{
     assert.equal(q('#review-layout').value,'5');
     click('[data-nav=quiz]');
     assert.equal(q('#quiz-layout').value,'4');
-    assert.equal(q('#quiz-source').options.length,2);
+    assert.ok(q('[name=quizfolder][value="hsk:1"]'));
+    q('[name=quizfolder][value="hsk:1"]').click();
+    await wait(()=>q('#quiz-available')?.textContent.includes('1 unique'));
     click('[data-action=start-quiz]');
     await wait(()=>q('[data-action="grade:Right"]'));
     click('[data-action="grade:Right"]');
